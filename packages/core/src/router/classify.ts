@@ -21,6 +21,11 @@ const FAST_PATTERNS = [
   /^(谢谢|感谢|thanks|thank you|ok|好的|收到)[!！。.~\s]*$/i,
 ];
 
+/** 纯寒暄 / 确认：这类消息永远走 fast 档，不需要「承接上一轮档位」 */
+export function isSmallTalk(text: string): boolean {
+  return FAST_PATTERNS.some((re) => re.test(text.trim()));
+}
+
 export function classifyTask(text: string, hasTaskCard = false): TaskClass {
   const t = text.trim();
   if (hasTaskCard) return { tier: 'flagship', reason: '任务卡派活，按旗舰档处理' };

@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { EnvConfig } from '../config.js';
 import type { ToolContext, ToolDef } from './index.js';
+import { sandboxBlocks } from './policy.js';
+import { childEnv, killTree } from './child-process.js';
 
 // ===== MCP stdio 客户端（JSON-RPC 2.0，换行分隔）=====
 // 每次 mcp_list / mcp_call 都重新 spawn → initialize → 用完即 kill，不常驻。
@@ -144,15 +146,15 @@ export class McpSession {
   static async connect(cfg: McpServerConfig): Promise<McpSession> {
     const useShell = needsShell(cfg.command);
     const spawnArgs = cfg.args ?? [];
+    // MCP server 是用户装进 mcp.json 的第三方程序：只给净化过的环境，配置里显式写的 env 再叠加（server 自己的密钥除外）
+    const env = childEnv(cfg.env);
     const proc = useShell
       ? spawn([cfg.command, ...spawnArgs.map(quoteForCmd)].join(' '), {
-          shell: true, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
-          env: cfg.env ? { ...process.env, ...cfg.env } : process.env,
+          shell: true, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env,
           cwd: cfg.cwd,
         })
       : spawn(cfg.command, spawnArgs, {
-          shell: false, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
-          env: cfg.env ? { ...process.env, ...cfg.env } : process.env,
+          shell: false, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env,
           cwd: cfg.cwd,
         });
 
@@ -185,7 +187,8 @@ export class McpSession {
     for (const [, p] of this.pending) clearTimeout(p.timer);
     this.pending.clear();
     try { this.proc.stdin!.end(); } catch { /* ignore */ }
-    try { this.proc.kill(); } catch { /* ignore */ }
+    // Windows 下走 shell 启动的 server，kill() 只结束 cmd.exe；真正的 server 进程要按进程树结束
+    killTree(this.proc);
   }
 }
 
@@ -218,11 +221,16 @@ export const mcpList: ToolDef = {
   risk: 'low',
   parameters: { type: 'object', properties: {} },
   async run(_args, ctx: ToolContext) {
+    // 列工具要把每个 server 拉起来（可能是 npx 现装现跑）：只读沙箱下不执行。
+    // 计划模式下保留——做计划时需要先知道有哪些 MCP 工具可用（列工具本身不改任何东西）。
+    const blocked = sandboxBlocks(ctx.settings.sandbox, 'mcp_list');
+    if (blocked) return fail(blocked);
     const cfg = loadMcpConfig(ctx.env);
     if ('error' in cfg) return fail(cfg.error);
     const lines: string[] = [];
     let anyOk = false;
     for (const server of cfg.servers) {
+      if (ctx.signal?.aborted) return fail('已停止');
       try {
         const tools = await withSession(server, (s) => s.listTools());
         const list: any[] = tools?.tools ?? [];
@@ -266,6 +274,7 @@ export const mcpCall: ToolDef = {
     }
 
     const decision = await ctx.approvals.request({
+      signal: ctx.signal, // 等审批时点「停止」要能立刻退出
       sessionId: ctx.sessionId,
       botName: ctx.bot.name,
       tool: 'mcp_call',

@@ -3,13 +3,13 @@
 # （%USERPROFILE%\.dsh\profiles\desktop\cordis.patch.yml）
 # 同时确认 package.json 的 dsh.profile.bundles 已包含 dsh-tribot-team
 
-# ---- 5 份角色预设 ----
+# ---- 6 份角色预设 ----
 - id: preset-tribot-dispatcher
   name: '@deepseek-ai/dsh-agent-preset'
   config:
     id: tribot-dispatcher
     name: TriBot 总管
-    description: 拆解、五段分派、合并、验收
+    description: 拆解、六段分派（含角色卡）、合并、验收
     plugins:
       - name: dsh-tribot-team
 - id: preset-tribot-researcher
@@ -44,6 +44,17 @@
     description: 对抗审查：结论/引用/边界/可执行性
     plugins:
       - name: dsh-tribot-team
+# 写手：成文类交付（文档/文案/报告）派它。完整方法论见 /tribot 技能的「写手」一节：
+# 先定读者、目的、行动；先提纲后成文；一稿求准、二稿求精；不编造数据与引文；
+# 输出契约为 主文 / 要点摘录 / 待确认。
+- id: preset-tribot-writer
+  name: '@deepseek-ai/dsh-agent-preset'
+  config:
+    id: tribot-writer
+    name: TriBot 写手
+    description: 专业写作：先定读者/目的/行动，先提纲后成文
+    plugins:
+      - name: dsh-tribot-team
 
 # ---- 子代理工具白名单：允许模型委派时选择以上预设 ----
 # 找到组合里 subagent 工具的条目（id 通常为 subagent 或类似），按 id 写覆盖：
@@ -54,3 +65,4 @@
 #     - tribot-engineer
 #     - tribot-steward
 #     - tribot-reviewer
+#     - tribot-writer

@@ -4,8 +4,8 @@
 //   pnpm eval:roles --dry      # 只做自检，不调模型
 import fs from 'node:fs';
 import path from 'node:path';
+import { api, requireToken } from './lib/local-server.mjs';
 
-const BASE = process.env.TRIBOT_URL || 'http://127.0.0.1:52805';
 const dry = process.argv.includes('--dry');
 
 const ROLES = [
@@ -52,23 +52,20 @@ function selfTest() {
   process.exit(ok ? 0 : 1);
 }
 
+// 地址与令牌取自 data/daemon.json（/api/* 一律要令牌；可用 TRIBOT_URL / TRIBOT_TOKEN 覆盖）
 async function getJson(p) {
-  const r = await fetch(`${BASE}${p}`);
-  if (!r.ok) throw new Error(`GET ${p} -> ${r.status}`);
-  return r.json();
+  return (await api(p)).json();
 }
 
 async function runOne(role, botId, sessionTitle) {
-  const created = await fetch(`${BASE}/api/sessions`, {
+  const created = await api('/api/sessions', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json; charset=utf-8' },
     body: JSON.stringify({ title: sessionTitle, type: 'chat' }),
   }).then((r) => r.json());
   const sessionId = created.session.id;
 
-  const res = await fetch(`${BASE}/api/chat`, {
+  const res = await api('/api/chat', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json; charset=utf-8' },
     body: JSON.stringify({ sessionId, botId, content: role.task, mode: 'auto', thinking: 'standard' }),
   });
   if (!res.body) throw new Error('没有 SSE 响应');
@@ -105,6 +102,7 @@ async function main() {
     selfTest();
     return;
   }
+  requireToken();
 
   const [{ providers }, { bots }] = await Promise.all([getJson('/api/providers'), getJson('/api/bots')]);
   const keyed = providers.filter((p) => p.hasKey && p.models.length > 0);

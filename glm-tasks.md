@@ -21,7 +21,7 @@
 - 设置 → 通用 → 皮肤出现 6 个色块 + 「无」
 - 点任意新预设能立即生效，刷新后仍保持（需要点「保存设置」）
 - `pnpm --filter @tribot/app exec tsc --noEmit -p tsconfig.renderer.json` 通过
-- `pnpm --filter @tribot/app exec vite build -c renderer/vite.config.ts` 通过
+- `pnpm --filter @tribot/app exec vite build -c renderer/vite.config.mts` 通过
 
 **禁区**：不要改皮肤上传逻辑、不要动服务端 `/api/skin`。
 

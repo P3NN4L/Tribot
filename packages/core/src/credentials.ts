@@ -14,6 +14,9 @@ export type CredentialId = ProviderId | 'tavily';
 
 export interface ProviderCredential {
   apiKey?: string;
+  /** 解不开的密文原文：只存在于内存对象里。保存时原样写回——
+   *  以前解密失败会被当成「空 Key」，之后保存任意一家凭证就把其它各家的密文写成了空串，永久丢失 */
+  apiKeyEncrypted?: string;
   baseURL?: string;
   updatedAt?: string;
 }
@@ -78,8 +81,9 @@ export function loadCredentials(dataDir: string): CredentialsFile {
         /* 换下一个候选密钥 */
       }
     }
-    // 主密钥换了 / 文件被改过：当作没有 Key，避免把密文当 Key 发出去
-    return { ...cred, apiKey: '' };
+    // 主密钥换了 / DPAPI 解不开：运行时当作没有 Key（绝不把密文当 Key 发出去），
+    // 但把密文原文带在内存里，保存时原样写回，别把用户其它家的凭证抹掉
+    return { ...cred, apiKey: '', apiKeyEncrypted: cred.apiKey };
   };
   const providers: CredentialsFile['providers'] = {};
   for (const [id, cred] of Object.entries(raw.providers ?? {})) {
@@ -99,10 +103,18 @@ export function loadCredentials(dataDir: string): CredentialsFile {
 
 export function saveCredentials(dataDir: string, creds: CredentialsFile): void {
   const key = masterKeyFromEnv() ?? ensureLocalKey(dataDir);
+  // apiKeyEncrypted 只是内存里的载体，不落盘
+  const strip = (cred: ProviderCredential): ProviderCredential => {
+    const { apiKeyEncrypted: _drop, ...rest } = cred;
+    void _drop;
+    return rest;
+  };
   const seal = (cred?: ProviderCredential): ProviderCredential | undefined => {
     if (!cred) return cred;
-    if (!cred.apiKey || isEncryptedSecret(cred.apiKey)) return cred;
-    return { ...cred, apiKey: encryptSecret(cred.apiKey, key) };
+    // 解不开的那一条：密文原样写回
+    if (!cred.apiKey) return cred.apiKeyEncrypted ? { ...strip(cred), apiKey: cred.apiKeyEncrypted } : strip(cred);
+    if (isEncryptedSecret(cred.apiKey)) return strip(cred);
+    return { ...strip(cred), apiKey: encryptSecret(cred.apiKey, key) };
   };
   const providers: CredentialsFile['providers'] = {};
   for (const [id, cred] of Object.entries(creds.providers ?? {})) {
@@ -151,8 +163,14 @@ export function setCredential(
   const current = getCredential(next, id) ?? {};
   const merged: ProviderCredential = { ...current, updatedAt: new Date().toISOString() };
   if (patch.apiKey !== undefined) {
-    if (patch.apiKey) merged.apiKey = patch.apiKey.trim();
-    else delete merged.apiKey;
+    if (patch.apiKey) {
+      merged.apiKey = patch.apiKey.trim();
+      delete merged.apiKeyEncrypted; // 用户重填了明文，旧的解不开的密文作废
+    } else {
+      // 用户主动清除：明文和密文一起清
+      delete merged.apiKey;
+      delete merged.apiKeyEncrypted;
+    }
   }
   if (patch.baseURL !== undefined) {
     if (patch.baseURL) merged.baseURL = patch.baseURL.trim().replace(/\/+$/, '');

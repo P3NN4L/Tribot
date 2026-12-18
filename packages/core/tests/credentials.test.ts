@@ -109,4 +109,38 @@ describe('凭证加密（AES-256-GCM）', () => {
     process.env.TRIBOT_MASTER_KEY = crypto.randomBytes(32).toString('base64');
     expect(loadCredentials(tmp).providers.glm?.apiKey).toBe('');
   });
+
+  it('解不开之后保存别的凭证，不会把它自己的密文抹掉；换回原密钥还能解出来', () => {
+    const ciphertext = JSON.parse(fs.readFileSync(credentialsPath(tmp), 'utf8')).providers.glm.apiKey;
+    expect(ciphertext).toMatch(/^enc:v1:/);
+
+    // 用户看到「未配置」，于是（在新密钥下）填了另一家的 Key
+    const next = setCredential(loadCredentials(tmp), 'deepseek', { apiKey: 'sk-deepseek-987654' });
+    saveCredentials(tmp, next);
+    const raw = JSON.parse(fs.readFileSync(credentialsPath(tmp), 'utf8'));
+    expect(raw.providers.glm.apiKey).toBe(ciphertext); // 以前这里会被写成空串，永久丢失
+    expect(raw.providers.deepseek.apiKey).toMatch(/^enc:v1:/);
+    expect(fs.readFileSync(credentialsPath(tmp), 'utf8')).not.toContain('sk-deepseek-987654');
+    expect(JSON.stringify(raw)).not.toContain('apiKeyEncrypted'); // 内存里的载体不落盘
+
+    // 换回原来的主密钥：GLM 的 Key 完好如初
+    process.env.TRIBOT_MASTER_KEY = KEY.toString('base64');
+    const back = loadCredentials(tmp);
+    expect(back.providers.glm?.apiKey).toBe('sk-secret-123456');
+    expect(back.providers.deepseek?.apiKey).toBe(''); // 这一条是用另一个密钥加密的，现在解不开，密文同样保留
+    saveCredentials(tmp, setCredential(back, 'glm', { apiKey: '' })); // 用户主动清除 GLM：明文与密文一起清
+    const cleared = JSON.parse(fs.readFileSync(credentialsPath(tmp), 'utf8'));
+    expect(cleared.providers.glm.apiKey).toBeUndefined();
+    expect(cleared.providers.deepseek.apiKey).toMatch(/^enc:v1:/);
+  });
+
+  it('用户重填明文后，旧的（解不开的）密文作废', () => {
+    process.env.TRIBOT_MASTER_KEY = crypto.randomBytes(32).toString('base64');
+    const rekeyed = setCredential(loadCredentials(tmp), 'glm', { apiKey: 'sk-new-glm-key' });
+    saveCredentials(tmp, rekeyed);
+    const raw = JSON.parse(fs.readFileSync(credentialsPath(tmp), 'utf8'));
+    expect(raw.providers.glm.apiKey).toMatch(/^enc:v1:/);
+    expect(loadCredentials(tmp).providers.glm?.apiKey).toBe('sk-new-glm-key');
+    process.env.TRIBOT_MASTER_KEY = KEY.toString('base64');
+  });
 });

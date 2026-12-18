@@ -1,11 +1,12 @@
 import type { AppSettings, Approval, ApprovalScope, RiskLevel, StreamEvent } from '@tribot/shared';
 import type { Db } from '../db.js';
 import { nowIso, uid } from '../config.js';
-import { SANDBOX_LABEL, grantMatches, sandboxAllows, sandboxBlocks, withGrant } from './policy.js';
+import { NEVER_GRANTABLE, SANDBOX_LABEL, grantKey, grantMatches, sandboxAllows, sandboxBlocks, withGrant } from './policy.js';
 
 // ===== 审批门 =====
-// 优先级：沙箱拒绝 > 已有授权 > 沙箱放行 > 审批模式（ask_first / auto）> 问用户
+// 优先级：沙箱拒绝 > 已有授权 > 沙箱放行 > 审批模式（ask_first / auto）> 无人值守直接拒绝 > 问用户
 // 用户批准时可选择作用域：仅本次 / 本会话 / 永久（后两者写入 settings.grants）。
+// 高危操作不接受「本会话 / 永久」：每次都要人确认。
 
 export type Decision = 'approved' | 'denied' | 'timeout';
 
@@ -34,12 +35,16 @@ interface PendingEntry {
 
 export class ApprovalService {
   private pending = new Map<string, PendingEntry>();
+  /** 本次 run 里已经被拒绝过的「工具 + 参数」：不再反复弹窗 */
+  private deniedThisRun = new Set<string>();
 
   constructor(
     private db: Db,
     private deps: ApprovalDeps,
     private emit: (e: StreamEvent) => void,
     private timeoutMs = 10 * 60_000,
+    /** 无人值守（定时例程）：没人会来点批准，需要确认的操作直接拒绝而不是空等 */
+    private unattended = false,
   ) {}
 
   /** 返回 approved / denied / timeout / aborted */
@@ -55,8 +60,9 @@ export class ApprovalService {
   }): Promise<Decision> {
     const settings = this.deps.getSettings();
     const blocked = sandboxBlocks(settings.sandbox, input.tool);
-    const grant = grantMatches(settings.grants, input.tool, input.sessionId);
+    const grant = grantMatches(settings.grants, input.tool, input.args, input.sessionId, input.risk);
     const sandboxPass = !blocked && sandboxAllows(settings.sandbox, input.tool, input.risk);
+    const fingerprint = `${input.tool}:${JSON.stringify(input.args ?? {})}`;
 
     let decision: Decision | null = null;
     let note = '';
@@ -65,13 +71,19 @@ export class ApprovalService {
       note = blocked;
     } else if (grant) {
       decision = 'approved';
-      note = `已有${grant.scope === 'always' ? '永久' : '本会话'}授权`;
+      note = `已有${grant.scope === 'always' ? '永久' : '本会话'}授权（${grant.key ?? grant.tool}）`;
     } else if (sandboxPass) {
       decision = 'approved';
       note = `沙箱「${SANDBOX_LABEL[settings.sandbox]}」放行`;
     } else if (settings.approval === 'auto') {
       decision = input.risk === 'high' ? 'denied' : 'approved';
       note = input.risk === 'high' ? '自动模式：高危直接拒绝' : '自动模式放行';
+    } else if (this.deniedThisRun.has(fingerprint)) {
+      decision = 'denied';
+      note = '本轮已拒绝过同样的操作，不再重复询问';
+    } else if (this.unattended) {
+      decision = 'denied';
+      note = '无人值守：需要确认的操作不会等待，直接拒绝';
     }
 
     const id = uid();
@@ -107,8 +119,11 @@ export class ApprovalService {
       const settle = (d: Decision, scope?: ApprovalScope) => {
         cleanup();
         try { this.mark(id, d); } catch { /* 库已关闭 */ }
-        if (d === 'approved' && scope && scope !== 'once') {
-          this.grant(input.tool, scope, input.sessionId);
+        if (d === 'denied' || d === 'timeout') this.deniedThisRun.add(fingerprint);
+        // 高危操作只认「仅本次」：不写入会话/永久授权（见 grantMatches 的同一条规则）
+        const grantable = input.risk !== 'high' && !NEVER_GRANTABLE.has(input.tool);
+        if (d === 'approved' && grantable && scope && scope !== 'once') {
+          this.grant(input.tool, grantKey(input.tool, input.args), scope, input.sessionId);
         }
         resolve(d);
       };
@@ -131,9 +146,9 @@ export class ApprovalService {
   }
 
   /** 写入授权（本会话 / 永久）并落库 */
-  grant(tool: string, scope: 'session' | 'always', sessionId: string): void {
+  grant(tool: string, key: string, scope: 'session' | 'always', sessionId: string): void {
     try {
-      const next = withGrant(this.deps.getSettings(), { tool, scope, sessionId });
+      const next = withGrant(this.deps.getSettings(), { tool, key, scope, sessionId });
       this.deps.saveSettings?.(next);
     } catch {
       // 授权写入失败不影响本次放行

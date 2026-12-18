@@ -13,7 +13,8 @@ const flag = (name, fallback) => {
   const i = args.indexOf(name);
   return i >= 0 && args[i + 1] ? args[i + 1] : fallback;
 };
-const BASE = flag('--base', process.env.BASE || 'http://127.0.0.1:47615');
+// 不指定就用 bench-speed.mjs 自己的发现逻辑（data/daemon.json 里的端口与令牌）
+const BASE = flag('--base', process.env.BASE || process.env.TRIBOT_URL || '');
 const MODELS = flag('--models', 'glm-5.3,glm-5.3-flash,MiniMax-M3.1-Flash').split(',');
 const THINK = flag('--think', 'fast,standard,deep').split(',');
 const OUT = flag('--out', path.join(root, 'docs', 'benchmarks.md'));
@@ -26,7 +27,7 @@ for (const model of MODELS) {
     const label = `${model} · ${THINK_LABEL[think] ?? think}`;
     process.stderr.write(`▶ ${label}\n`);
     const r = spawnSync(process.execPath, [path.join(root, 'scripts', 'bench-speed.mjs'), model, think], {
-      cwd: root, encoding: 'utf8', env: { ...process.env, BASE },
+      cwd: root, encoding: 'utf8', env: { ...process.env, ...(BASE ? { BASE } : {}) },
     });
     const line = (r.stdout || '').trim().split('\n').pop() || '';
     let j = null;
@@ -40,7 +41,7 @@ const lines = [];
 lines.push('# 流式速度基准（benchmarks）');
 lines.push('');
 lines.push(`- 生成时间：${new Date().toLocaleString('zh-CN')}`);
-lines.push(`- 服务端：\`${BASE}\`（本地 dev server，真实 API）`);
+lines.push(`- 服务端：\`${BASE || 'data/daemon.json 里的本地 server'}\`（本地 dev server，真实 API）`);
 lines.push('- 测量口径：`scripts/bench-speed.mjs`（POST /api/chat 流式）');
 lines.push('  - **TTFT** = 请求发出 → 第一个非 reasoning token（秒）');
 lines.push('  - **总时** = 请求发出 → done（秒）；**tok/s** = outputTokens ÷ (总时 − TTFT)');

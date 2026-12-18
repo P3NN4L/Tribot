@@ -75,16 +75,20 @@ export function recordCommandChanges(
 ): number {
   const after = snapshotWorkspaces(roots);
   let recorded = 0;
+  // 快照被截断时，「before 里没有」不代表「命令新建的」：那个文件可能只是在截断点之后才没被拍到。
+  // 这时如果把它登记成「新建文件」，回滚就会把用户原有的文件删掉。
+  const canRecordNew = !before.truncated && !after.truncated;
   for (const [filePath, prev] of before.files) {
     if (recorded >= 100) break;
     const next = after.files.get(filePath);
     if (next && next.hash === prev.hash) continue;
+    if (!next && after.truncated && fs.existsSync(filePath)) continue; // after 没拍到：变化情况未知，不登记
     if (addFileCheckpoint(db, {
       sessionId, tool: 'run_command', root: prev.root, filePath, before: prev.content, existed: true,
     })) recorded += 1;
   }
   for (const [filePath, next] of after.files) {
-    if (recorded >= 100) break;
+    if (!canRecordNew || recorded >= 100) break;
     if (before.files.has(filePath)) continue;
     if (addFileCheckpoint(db, {
       sessionId, tool: 'run_command', root: next.root, filePath, before: null, existed: false,

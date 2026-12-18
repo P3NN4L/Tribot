@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // 单次测速：node scripts/bench-speed.mjs [model] [thinking] [prompt]
-// 依赖本地服务在跑（默认 http://127.0.0.1:52805，可用 BASE 环境变量覆盖）。
+// 依赖本地服务在跑：地址与令牌取自 data/daemon.json（可用 TRIBOT_URL / TRIBOT_TOKEN 环境变量覆盖）。
 // 输出单行 JSON：ttft / total / outTokens / tokPerSec / route 等。
-const BASE = process.env.BASE || 'http://127.0.0.1:52805';
+import { api, requireToken } from './lib/local-server.mjs';
+
 const model = process.argv[2];
 const thinking = process.argv[3] || 'fast';
 const prompt = process.argv[4] || '用三句话解释什么是缓存命中率。';
@@ -11,10 +12,10 @@ if (!model) {
   console.error('用法: node scripts/bench-speed.mjs <model> [thinking] [prompt]');
   process.exit(2);
 }
+requireToken();
 
-const created = await (await fetch(`${BASE}/api/sessions`, {
-  method: 'POST', headers: { 'Content-Type': 'application/json; charset=utf-8' },
-  body: JSON.stringify({ title: `测速 ${model}`, type: 'chat' }),
+const created = await (await api('/api/sessions', {
+  method: 'POST', body: JSON.stringify({ title: `测速 ${model}`, type: 'chat' }),
 })).json();
 const sessionId = created.session.id;
 const t0 = performance.now();
@@ -23,9 +24,8 @@ let answer = '';
 let usage = null;
 let route = null;
 
-const res = await fetch(`${BASE}/api/chat`, {
-  method: 'POST', headers: { 'Content-Type': 'application/json; charset=utf-8' },
-  body: JSON.stringify({ sessionId, content: prompt, mode: 'manual', model, thinking }),
+const res = await api('/api/chat', {
+  method: 'POST', body: JSON.stringify({ sessionId, content: prompt, mode: 'manual', model, thinking }),
 });
 const reader = res.body.getReader();
 const dec = new TextDecoder();

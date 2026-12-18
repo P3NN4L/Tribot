@@ -7,7 +7,8 @@ const rendererDir = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig(({ command }) => ({
   root: rendererDir,
-  // 打包后是 file:// 加载，资源必须用相对路径，否则 /assets/* 会解析到盘符根目录 → 黑屏
+  // 构建产物由本地 server 托管在 http://127.0.0.1:<port>/（开发时由 Vite 托管在另一个端口）。
+  // 资源用相对路径：这份构建挂在哪个端口都能加载，不依赖固定端口。
   base: command === 'build' ? './' : '/',
   plugins: [react()],
   server: {

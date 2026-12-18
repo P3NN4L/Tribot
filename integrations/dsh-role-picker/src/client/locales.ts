@@ -5,6 +5,9 @@ export const NS = 'tribot-role-picker'
 export const zh = {
   'choose': '选择角色',
   'chooseAria': '选择 TriBot 角色',
+  'lastRoleHint': '（上次：{role}）',
+  'chooseTitle': '点一下才会把 /tribot <角色> 填进输入框；不点选，这条消息就不带角色',
+  'lastRoleTitle': '上次用的是「{role}」，但输入框里还没有 /tribot 前缀：点一下选角才会填入，发送后才生效',
   'menuAria': 'TriBot 角色',
   'switchAria': '启用或停用 TriBot 角色选择（仅当前会话）',
   'statsSaved': '已省',
@@ -23,13 +26,16 @@ export const zh = {
   'role.writer': '写手',
   'role.writer.desc': '专业写作：文档 / 文案 / 报告',
   'role.team': '团队',
-  'role.team.desc': '总管 → 专家 → 审稿人',
+  'role.team.desc': '总管 → 专家 → 审稿人；自动建工作流',
 }
 
 /** English copy. */
 export const en: typeof zh = {
   'choose': 'Choose role',
   'chooseAria': 'Choose a TriBot role',
+  'lastRoleHint': '(last: {role})',
+  'chooseTitle': 'Click to pick a role; /tribot <role> is written into the draft only when you pick one',
+  'lastRoleTitle': 'Last used "{role}", but the draft has no /tribot prefix yet: pick a role to fill it in; it takes effect only after you send',
   'menuAria': 'TriBot roles',
   'switchAria': 'Enable or disable the TriBot role picker (this session only)',
   'statsSaved': 'saved',
@@ -48,5 +54,5 @@ export const en: typeof zh = {
   'role.writer': 'Writer',
   'role.writer.desc': 'Docs / copy / reports, clear and precise',
   'role.team': 'Team',
-  'role.team.desc': 'Dispatcher → specialist → reviewer',
+  'role.team.desc': 'Dispatcher → specialist → reviewer; auto workflow',
 }

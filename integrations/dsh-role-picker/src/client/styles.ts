@@ -46,6 +46,11 @@ const CSS = `
   opacity: .55;
 }
 
+.tribot-role-last {
+  font-size: 11px;
+  opacity: .6;
+}
+
 .tribot-role-switch {
   display: inline-flex;
   align-items: center;

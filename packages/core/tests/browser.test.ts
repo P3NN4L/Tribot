@@ -59,7 +59,9 @@ describe('browser 工具（本地 http 页）', () => {
     __resetBrowserStateForTest(); // 每条用例独立，不依赖执行顺序
   });
 
-  const makeCtx = (over?: { settings?: AppSettings; planMode?: boolean }): ToolContext => {
+  const makeCtx = (over?: {
+    settings?: AppSettings; planMode?: boolean; approvals?: ToolContext['approvals']; onRisk?: (risk: string) => void;
+  }): ToolContext => {
     const s = over?.settings ?? settings;
     return {
       db,
@@ -73,9 +75,31 @@ describe('browser 工具（本地 http 页）', () => {
       workspaceDir: tmp,
       emit: () => {},
       planMode: over?.planMode,
-      approvals: new ApprovalService(db, { getSettings: () => s }, () => {}, 1000),
+      // 测试页在 127.0.0.1，按设计属于「本机地址 = 高危」。这些用例验证的是页面操作本身，
+      // 所以默认用一个直接放行的审批桩；权限相关的行为在下面单独的用例里用真实审批服务验证。
+      approvals: over?.approvals ?? ({
+        request: async (input: { risk: string }) => { over?.onRisk?.(input.risk); return 'approved'; },
+      } as unknown as ApprovalService),
     };
   };
+
+  it('本机 / 内网地址按高危请求审批：全权 + 自动模式下不会被静默放行', async () => {
+    const real = new ApprovalService(db, { getSettings: () => settings }, () => {}, 1000);
+    const r = await browser.run({ action: 'open', url: `${base}/page.html` }, makeCtx({ approvals: real }));
+    expect(r.ok).toBe(false);
+    expect(r.output).toContain('审批未通过');
+  }, 30_000);
+
+  it('记住的 URL 按会话隔离：另一个会话看不到这个会话打开的页面', async () => {
+    const ctxA = makeCtx();
+    await browser.run({ action: 'open', url: `${base}/page.html` }, ctxA);
+    const ctxB = { ...makeCtx(), sessionId: 's2' };
+    const r = await browser.run({ action: 'text' }, ctxB);
+    expect(r.ok).toBe(false);
+    expect(r.output).toContain('browser open');
+    const inA = await browser.run({ action: 'text' }, ctxA);
+    expect(inA.ok).toBe(true);
+  }, 90_000);
 
   it('没 open 之前：text / click 报错提示先 open', async () => {
     const r = await browser.run({ action: 'text' }, makeCtx());
@@ -160,7 +184,8 @@ describe('browser 工具（本地 http 页）', () => {
 
   it('只读沙箱：现有权限体系拦截 browser', async () => {
     const readOnly = { ...DEFAULT_SETTINGS, approval: 'ask_first', sandbox: 'read_only' as const };
-    const r = await browser.run({ action: 'open', url: `${base}/page.html` }, makeCtx({ settings: readOnly }));
+    const real = new ApprovalService(db, { getSettings: () => readOnly }, () => {}, 1000);
+    const r = await browser.run({ action: 'open', url: `${base}/page.html` }, makeCtx({ settings: readOnly, approvals: real }));
     expect(r.ok).toBe(false);
     expect(r.output).toContain('审批未通过');
   }, 30_000);

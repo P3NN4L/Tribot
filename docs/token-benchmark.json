@@ -1,64 +1,75 @@
 {
-  "systemTokens": 861,
-  "toolTokens": 1870,
-  "prefixTokens": 2731,
+  "systemTokens": 913,
+  "toolTokens": 1950,
+  "prefixTokens": 2863,
   "rows": [
     {
-      "file": "packages/core/src/engine/index.ts",
+      "key": "source",
+      "candidates": [
+        "packages/core/src/engine/index.ts"
+      ],
       "kind": "read",
       "label": "读源码",
-      "chars": 19644,
-      "lines": 456,
-      "tokens": 5378,
-      "afterRead": 5378,
-      "readNote": "0%（不足 2000 行）",
-      "packedTokens": 554,
-      "spillSaved": 89.7
+      "file": "packages/core/src/engine/index.ts",
+      "chars": 23720,
+      "lines": 554,
+      "tokens": 6741,
+      "keptTokens": 1444,
+      "gate": "分页，省 78.6%"
     },
     {
-      "file": "README.md",
+      "key": "readme",
+      "candidates": [
+        "README.md"
+      ],
       "kind": "read",
       "label": "读文档",
-      "chars": 4154,
-      "lines": 158,
-      "tokens": 2374,
-      "afterRead": 2374,
-      "readNote": "0%（不足 2000 行）",
-      "packedTokens": 2374,
-      "spillSaved": 0
+      "file": "README.md",
+      "chars": 5458,
+      "lines": 173,
+      "tokens": 3177,
+      "keptTokens": 3006,
+      "gate": "分页，省 5.4%"
     },
     {
-      "file": "pnpm-lock.yaml",
+      "key": "lockfile",
+      "candidates": [
+        "pnpm-lock.yaml",
+        "packages/server/src/index.ts"
+      ],
       "kind": "read",
       "label": "读 lockfile",
+      "file": "pnpm-lock.yaml",
       "chars": 97040,
       "lines": 2980,
       "tokens": 45080,
-      "afterRead": 35549,
-      "readNote": "21.1%",
-      "packedTokens": 1045,
-      "spillSaved": 97.7
+      "keptTokens": 2367,
+      "gate": "分页，省 94.7%"
     },
     {
-      "file": "packages/app/build/server.cjs",
+      "key": "output",
+      "candidates": [
+        "packages/app/build/server.cjs",
+        "packages/app/build/main.cjs",
+        "packages/app/electron/main.ts"
+      ],
       "kind": "output",
       "label": "命令输出（cat 打包产物）",
+      "file": "packages/app/build/server.cjs",
       "chars": 2475704,
       "lines": 62324,
       "tokens": 629432,
-      "afterRead": null,
-      "readNote": "",
-      "packedTokens": 632,
-      "spillSaved": 99.9
+      "keptTokens": 632,
+      "gate": "压缩，省 99.9%"
     }
   ],
-  "historyTokens": 14565,
-  "compactedTokens": 6081,
+  "historyTokens": 14319,
+  "compactedTokens": 5939,
   "turns": 30,
-  "totalNoCache": 165630,
-  "totalWithPrefixCache": 91893.00000000001,
-  "repeatWaste": 11286,
-  "repeatSaved": 3762,
-  "scenarioNaive": 853802,
-  "scenarioTriBot": 99706.00000000001
+  "totalNoCache": 169590,
+  "totalWithPrefixCache": 92289.00000000003,
+  "repeatWaste": 11580,
+  "repeatSaved": 3860,
+  "scenarioNaive": 858859,
+  "scenarioTriBot": 102154.00000000003
 }

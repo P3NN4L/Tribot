@@ -56,22 +56,31 @@ for (const [entry, outfile] of [
   });
 }
 
-const serverPort = await freePort();
+// 两个端口先定下来：server 要知道 Vite 的源（跨端口调 /api/* 靠 CORS 放行它），所以 Vite 的端口得先选好
+const [serverPort, vitePort] = [await freePort(), await freePort()];
+const viteUrl = `http://127.0.0.1:${vitePort}/`;
+
 console.log(`[dev] 2/4 启动 server 子进程（端口 ${serverPort}）…`);
 const serverProc = fork(path.join(buildDir, 'server.cjs'), [], {
   cwd: repoRoot,
-  env: { ...process.env, TRIBOT_ROOT: repoRoot, TRIBOT_PORT: String(serverPort), TRIBOT_AUTOSTART: '1' },
+  env: {
+    ...process.env,
+    TRIBOT_ROOT: repoRoot,
+    TRIBOT_PORT: String(serverPort),
+    TRIBOT_AUTOSTART: '1',
+    TRIBOT_DEV_URL: viteUrl,
+    // 开发时把带令牌的浏览器入口打到控制台（不想直接开 Electron、只在浏览器里调界面时用）
+    TRIBOT_PRINT_TOKEN_URL: process.env.TRIBOT_PRINT_TOKEN_URL ?? '1',
+  },
   stdio: 'inherit',
 });
 
-const vitePort = await freePort();
 console.log(`[dev] 3/4 启动 vite（渲染层，端口 ${vitePort}）…`);
 const viteBin = path.join(appDir, 'node_modules', 'vite', 'bin', 'vite.js');
 const viteProc = spawn(process.execPath, [
-  viteBin, '-c', 'renderer/vite.config.ts', '--port', String(vitePort), '--strictPort',
+  viteBin, '-c', 'renderer/vite.config.mts', '--port', String(vitePort), '--strictPort',
 ], { cwd: appDir, stdio: 'inherit' });
 
-const viteUrl = `http://127.0.0.1:${vitePort}/`;
 if (!(await waitHttp(viteUrl))) {
   console.error('[dev] vite 启动超时，退出');
   process.exit(1);
@@ -91,15 +100,28 @@ const electronProc = spawn(process.execPath, [electronCli, appDir], {
   stdio: 'inherit',
 });
 
+/** 让 server 自己收尾（停调度、删 daemon.json），3 秒没退再强杀。直接 kill 的话端口和数据库要等进程消失才释放 */
+const stopServer = () => new Promise((resolve) => {
+  if (serverProc.exitCode !== null || serverProc.signalCode !== null) {
+    resolve();
+    return;
+  }
+  serverProc.once('exit', () => resolve());
+  try { serverProc.send({ tribot: 'shutdown' }); } catch { /* 通道已经断了 */ }
+  setTimeout(() => { try { serverProc.kill(); } catch { /* ignore */ } resolve(); }, 3000).unref();
+});
+
 const cleanup = () => {
-  for (const p of [electronProc, serverProc, viteProc]) {
+  for (const p of [electronProc, viteProc]) {
     try { p.kill(); } catch { /* ignore */ }
   }
+  void stopServer();
 };
 electronProc.on('exit', (code) => {
   console.log(`[dev] Electron 退出（code=${code}），收尾`);
   cleanup();
-  process.exit(code ?? 0);
+  // 等 server 退了再结束：process.exit 会掐断 IPC，刚发出去的 shutdown 就丢了
+  void stopServer().finally(() => process.exit(code ?? 0));
 });
-process.on('SIGINT', () => { cleanup(); process.exit(0); });
-process.on('SIGTERM', () => { cleanup(); process.exit(0); });
+process.on('SIGINT', async () => { cleanup(); await stopServer(); process.exit(0); });
+process.on('SIGTERM', async () => { cleanup(); await stopServer(); process.exit(0); });

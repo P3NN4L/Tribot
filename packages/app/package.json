@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "dev:server": "node scripts/dev-server.mjs",
-    "dev:web": "vite",
+    "dev:web": "vite -c renderer/vite.config.mts",
     "typecheck": "tsc --noEmit -p tsconfig.renderer.json && tsc --noEmit -p tsconfig.electron.json"
   },
   "dependencies": {

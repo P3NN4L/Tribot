@@ -5,7 +5,7 @@
   "description": "TriBot — 类 Grok Bot 的本地 Bot 团队工作台（GLM + MiniMax + DeepSeek）",
   "packageManager": "pnpm@12.6.0",
   "engines": {
-    "node": ">=22.5"
+    "node": ">=22.13"
   },
   "scripts": {
     "dev": "pnpm --filter @tribot/app dev",
@@ -14,13 +14,15 @@
     "cli": "node packages/cli/tb.mjs",
     "test": "pnpm -r --if-present test",
     "typecheck": "pnpm -r --if-present typecheck",
+    "smoke": "node scripts/smoke-electron.mjs",
     "bench": "node scripts/bench.mjs",
     "bench:speed": "node scripts/bench-speed-matrix.mjs",
     "eval:roles": "node scripts/eval-roles.mjs",
     "package": "node scripts/package-portable.mjs",
     "installer": "node scripts/package-installer.mjs",
     "package:targets": "node scripts/package-target-installers.mjs",
-    "package:native": "node scripts/package-native-shell.mjs"
+    "package:native": "node scripts/package-native-shell.mjs",
+    "package:shell-src": "node scripts/package-shell-src.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.6.5",

@@ -1,16 +1,31 @@
 import type {
   AppSettings, Approval, ApprovalScope, Bot, ChatMessage, ChatRequest, CheckpointInfo, ContextInsight, HealthInfo, ModelInfo,
-  PluginCatalog, PluginInfo, ProviderInfo, QuotaSnapshot, Routine, RoutineRun, Session, SkillMeta, StreamEvent,
+  PluginCatalog, PluginInfo, ProviderInfo, QuotaSnapshot, Routine, RoutineRun, Session, SkillMeta, StatusInfo, StreamEvent,
   TaskCard, ThinkingEffort, ToolGrant,
 } from '@tribot/shared';
 
 // ===== 本地 server 的 HTTP/SSE 客户端（Electron 渲染层 & 浏览器调试共用）=====
 
+/** 启动器经 URL 把端口与令牌交给页面。
+ *  用的是片段（#port=…&token=…）：片段不会进 Referer 与访问日志；旧的 ?port= 查询参数仍然兼容。
+ *  server 不再往 HTML 里注入令牌——内联脚本会被页面自己的 CSP 拦掉，而且 / 不需要令牌就能取到。 */
+function readLaunchParams(): { port: string | null; token: string | null } {
+  const pick = (params: URLSearchParams) => ({ port: params.get('port'), token: params.get('token') });
+  const hash = pick(new URLSearchParams(location.hash.replace(/^#/, '')));
+  const query = pick(new URLSearchParams(location.search));
+  return { port: hash.port ?? query.port, token: hash.token ?? query.token };
+}
+
+const launch = readLaunchParams();
+// 从地址栏里抹掉端口与令牌，别留在前进 / 后退历史里
+if (launch.token || launch.port) {
+  try { history.replaceState(null, '', location.pathname); } catch { /* ignore */ }
+}
+
 function initialPort(): string {
-  const q = new URLSearchParams(location.search).get('port');
-  if (q) {
-    localStorage.setItem('tribot_port', q);
-    return q;
+  if (launch.port) {
+    localStorage.setItem('tribot_port', launch.port);
+    return launch.port;
   }
   return localStorage.getItem('tribot_port') || '47615';
 }
@@ -22,18 +37,12 @@ export function setPort(p: string): void {
   localStorage.setItem('tribot_port', p);
 }
 
-// ===== 本地令牌（B1）：server 只放行本机来源，且 /api/* 必须带令牌 =====
-// 来源优先级：Electron 主进程经 URL 传入 > server 注入的 window.__TRIBOT_TOKEN__ > localStorage
+// ===== 本地令牌：/api/* 一律要带（见 server 的鉴权钩子）=====
+// 来源只有两个：启动器经 URL 片段传入 > 本标签页的 sessionStorage（令牌只活在当前标签页）
 function initialToken(): string {
-  const q = new URLSearchParams(location.search).get('token');
-  if (q) {
-    try { sessionStorage.setItem('tribot_token', q); } catch { /* ignore */ }
-    return q;
-  }
-  const injected = (globalThis as { __TRIBOT_TOKEN__?: string }).__TRIBOT_TOKEN__;
-  if (injected) {
-    try { sessionStorage.setItem('tribot_token', injected); } catch { /* ignore */ }
-    return injected;
+  if (launch.token) {
+    try { sessionStorage.setItem('tribot_token', launch.token); } catch { /* ignore */ }
+    return launch.token;
   }
   try { return sessionStorage.getItem('tribot_token') ?? ''; } catch { return ''; }
 }
@@ -47,8 +56,18 @@ export function setToken(t: string): void {
 export const authHeaders = (): Record<string, string> => (token ? { Authorization: `Bearer ${token}` } : {});
 
 export const baseUrl = (): string => `http://127.0.0.1:${port}`;
-/** 皮肤图片地址（带版本号避免缓存） */
+/** 皮肤图片地址（带版本号避免缓存）。<img> / CSS background 带不了鉴权头，要用 fetchBlobUrl 取 */
 export const skinUrl = (v?: string): string => `${baseUrl()}/api/skin/image${v ? `?v=${encodeURIComponent(v)}` : ''}`;
+
+/** 带鉴权头取回一张图片，转成 blob: 地址交给 <img> 或 CSS background */
+export async function fetchBlobUrl(url: string): Promise<string> {
+  const res = await fetch(url, { headers: authHeaders() });
+  if (!res.ok) {
+    noteUnauthorized(res.status);
+    throw new Error(`HTTP ${res.status}`);
+  }
+  return URL.createObjectURL(await res.blob());
+}
 
 export interface ProviderPreset {
   id: string;
@@ -105,6 +124,11 @@ export interface TestResult {
   models?: number;
 }
 
+/** 请求被拒（401）：令牌缺失或已失效。通知外层切到「缺少令牌」那一屏，免得每个请求各自弹一条错误 */
+function noteUnauthorized(status: number): void {
+  if (status === 401) window.dispatchEvent(new CustomEvent('tribot:unauthorized'));
+}
+
 export async function json<T>(path: string, init?: RequestInit): Promise<T> {
   const hasBody = init?.body != null;
   const res = await fetch(`${baseUrl()}${path}`, {
@@ -112,6 +136,7 @@ export async function json<T>(path: string, init?: RequestInit): Promise<T> {
     headers: { ...authHeaders(), ...(hasBody ? { 'Content-Type': 'application/json' } : {}), ...(init?.headers ?? {}) },
   });
   if (!res.ok) {
+    noteUnauthorized(res.status);
     const text = await res.text().catch(() => '');
     throw new Error(`HTTP ${res.status} ${path}：${text.slice(0, 200)}`);
   }
@@ -126,6 +151,20 @@ export async function checkHealth(timeoutMs = 1200): Promise<HealthInfo | null> 
     return h;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 连得上 server 之后还要确认令牌有效：/api/health 是免令牌的，它通了不代表能调别的接口 */
+export async function verifyAuth(timeoutMs = 1500): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    await json<StatusInfo>('/api/status', { signal: controller.signal });
+    return true;
+  } catch {
+    return false;
   } finally {
     clearTimeout(timer);
   }
@@ -238,6 +277,8 @@ export const api = {
   runRoutine: (id: string) => json<{ status: string; summary: string }>(`/api/routines/${id}/run`, { method: 'POST' }),
   settings: () => json<{ settings: AppSettings }>('/api/settings'),
   saveSettings: (s: Partial<AppSettings>) => json<{ settings: AppSettings }>('/api/settings', { method: 'PUT', body: JSON.stringify(s) }),
+  status: () => json<StatusInfo>('/api/status'),
+  resetBotPrompt: (id: string) => json<{ ok: boolean; bot: Bot }>(`/api/bots/${id}/reset-prompt`, { method: 'POST' }),
 };
 
 // ---------- SSE 聊天流 ----------
@@ -253,6 +294,7 @@ export async function streamChat(
     signal,
   });
   if (!res.ok || !res.body) {
+    noteUnauthorized(res.status);
     const text = await res.text().catch(() => '');
     throw new Error(`HTTP ${res.status}：${text.slice(0, 200)}`);
   }

@@ -13,10 +13,10 @@ DSH 插件生态处于**爆发式增长早期**：市场索引已收录 15,748 �
 
 | 通道 | 结果 |
 |---|---|
-| `web_search` / `x_search` / `read_page` | modsearch 桥损坏：`D:\lora-bundle\dsh-plugins\modsearch\dist\main.js` 不存在（`D:\lora-bundle` 目录存在，文件缺失） |
+| `web_search` / `x_search` / `read_page` | modsearch 桥损坏：`<本机插件目录>\dsh-plugins\modsearch\dist\main.js` 不存在（`<本机插件目录>` 目录存在，文件缺失） |
 | `web_fetch` | 本机注册了两个可用 provider（deepseek-fetch-api、http），未指定其一，调用被拒 |
 | shell 直连 GitHub API | TLS 握手失败（curl exit 35，强制 TLS 1.2 无效） |
-| shell 经系统代理 127.0.0.1:7890 | 代理进程未运行（curl exit 7） |
+| shell 经系统代理 `<代理地址>` | 代理进程未运行（curl exit 7） |
 
 因此本简报全部结论基于**本地一手 A 级来源**（见第八节），共采信 **3 个来源**；另缓存内含 2,566 条插件主页链接（16.3%）**均未联网复核**。本地分析共 3 轮 + 联网失败尝试 9 次，合计 12 轮。
 
@@ -94,9 +94,9 @@ DSH 插件生态处于**爆发式增长早期**：市场索引已收录 15,748 �
 ## 八、来源清单
 
 **采信来源（3 个，A 级一手，均为本机文件）**：
-1. `C:\Users\admin\.dsh\plugins\dsh-market\plugins-cache.json` —— 官方市场全量缓存（generatedAt 2026-10-27T23:07:01.819Z，15,748 条；本简报所有数字出处）
-2. `C:\Users\admin\.dsh\plugins\` 与 `C:\Users\admin\.dsh\skills\` —— 本机安装实况（dsh-market 缓存 + tribot 技能）
-3. `D:\lora-bundle\dsh-plugins\modsearch\dist\main.js` 缺失现场 —— 联网桥损坏证据
+1. `<用户目录>\.dsh\plugins\dsh-market\plugins-cache.json` —— 官方市场全量缓存（generatedAt 2026-10-27T23:07:01.819Z，15,748 条；本简报所有数字出处）
+2. `<用户目录>\.dsh\plugins\` 与 `<用户目录>\.dsh\skills\` —— 本机安装实况（dsh-market 缓存 + tribot 技能）
+3. `<本机插件目录>\dsh-plugins\modsearch\dist\main.js` 缺失现场 —— 联网桥损坏证据
 
 **缓存内登记、未联网复核的生态入口（C 级，仅供参考）**：
 - 插件精选清单：https://awesome-dsh-plugin.com

@@ -44,7 +44,9 @@ export function weekStartShanghai(now: Date = new Date()): string {
     month: '2-digit',
     day: '2-digit',
   }).format(guess);
-  return `${ymd}T00:00:00+08:00`;
+  // 换算成 UTC 的 ISO 字符串：usage_events.ts 存的是 `…Z` 形式，SQL 里按字符串比较，两边必须是同一种写法。
+  // 以前返回 `…T00:00:00+08:00`，每周一 00:00–08:00（北京时间）的用量会被漏算。
+  return new Date(`${ymd}T00:00:00+08:00`).toISOString();
 }
 
 /** 当前 5 小时窗口起点（本地自计量的近似分桶） */

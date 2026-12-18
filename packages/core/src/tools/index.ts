@@ -1,14 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import dns from 'node:dns';
+import { spawn, type ChildProcess } from 'node:child_process';
 import type { AppSettings, Bot, RiskLevel, StreamEvent } from '@tribot/shared';
 import type { ToolSchema } from '../llm/client.js';
 import type { Db } from '../db.js';
 import type { EnvConfig } from '../config.js';
 import type { ApprovalService } from './approval.js';
-import { sandboxBlocks } from './policy.js';
+import { sandboxBlocks, tokenizeCommand } from './policy.js';
+import { childEnv, killTree, runCaptured, TREE_SPAWN_OPTIONS } from './child-process.js';
+import { dataDirViolation, realContained } from './path-guard.js';
 import { loadSkillBody } from '../skills/loader.js';
-import { readPackedOutput } from '../engine/compress.js';
+import { TOOL_OUTPUT_LIMIT, readPackedOutput } from '../engine/compress.js';
 import { mcpList, mcpCall } from './mcp.js';
 import { browser } from './browser.js';
 import { desktop } from './desktop.js';
@@ -54,29 +57,8 @@ export function rootsOf(ctx: ToolContext): string[] {
   return ctx.workspaceDirs && ctx.workspaceDirs.length > 0 ? ctx.workspaceDirs : [ctx.workspaceDir];
 }
 
-/** S1：词法通过后再做真实路径校验，防符号链接把访问点指到工作区外 */
-function realContained(roots: string[], target: string): boolean {
-  const realOrSelf = (p: string): string => {
-    try { return fs.realpathSync(p); } catch { return p; }
-  };
-  let cur = target;
-  const tail: string[] = [];
-  for (let i = 0; i < 64; i++) {
-    if (fs.existsSync(cur)) {
-      const real = path.join(realOrSelf(cur), ...tail.reverse());
-      return roots.some((root) => {
-        const rr = realOrSelf(root);
-        const rel = path.relative(rr, real);
-        return !rel.startsWith('..') && !path.isAbsolute(rel);
-      });
-    }
-    tail.push(path.basename(cur));
-    const parent = path.dirname(cur);
-    if (parent === cur) return false;
-    cur = parent;
-  }
-  return false;
-}
+// 路径守卫在 path-guard.ts：server 的文件预览接口与检查点恢复也用同一份实现
+export { dataDirViolation, realContained } from './path-guard.js';
 
 /** 把路径锁进任意一个工作目录，防逃逸（词法 + 真实路径双重校验） */
 export function safeResolve(roots: string[], rel: string): string | null {
@@ -118,7 +100,11 @@ function hasRead(sessionId: string, absPath: string): boolean {
   return !!readPaths.get(sessionId)?.has(normKey(absPath));
 }
 
-const MAX_READ_LINES = 2000;
+export const MAX_READ_LINES = 2000;
+/** 单次 read_file 返回正文的字符预算：按它决定这一页真正装得下多少行，头信息才不会与实际内容对不上。
+ *  取「压缩阈值 − 余量」而不是随手写的数：引擎会把超过 TOOL_OUTPUT_LIMIT 的工具输出再压缩一遍
+ *  （只留头 1800 + 尾 300），预算要是高过它，满页就会被二次压缩，分页等于白做。 */
+export const MAX_READ_CHARS = TOOL_OUTPUT_LIMIT - 1000;
 
 // ---------- 文件 ----------
 
@@ -130,6 +116,8 @@ const listDir: ToolDef = {
   async run(args, ctx) {
     const dir = safeResolve(rootsOf(ctx), args.path ?? '');
     if (!dir) return err('路径越界：只允许访问自己工作区内的路径');
+    const secret = dataDirViolation(ctx.env.dataDir, dir);
+    if (secret) return err(secret);
     try {
       const entries = fs.readdirSync(dir, { withFileTypes: true });
       if (entries.length === 0) return ok('（空目录）');
@@ -142,7 +130,7 @@ const listDir: ToolDef = {
 
 const readFile: ToolDef = {
   name: 'read_file',
-  description: `读取工作区内一个文本文件。默认一次最多返回 ${MAX_READ_LINES} 行；长文件用 offset/limit 分段读（先读头部，需要再往下翻）。`,
+  description: `读取工作区内一个文本文件。默认一次最多返回 ${MAX_READ_LINES} 行、正文不超过 ${MAX_READ_CHARS} 字符（装不下的行不会悄悄截掉，头信息会写明返回到第几行）；长文件用 offset/limit 分段读（先读头部，需要再往下翻）。`,
   risk: 'low',
   parameters: {
     type: 'object',
@@ -156,6 +144,8 @@ const readFile: ToolDef = {
   async run(args, ctx) {
     const p = safeResolve(rootsOf(ctx), args.path ?? '');
     if (!p) return err('路径越界');
+    const secret = dataDirViolation(ctx.env.dataDir, p);
+    if (secret) return err(secret);
     try {
       const stat = fs.statSync(p);
       if (stat.size > 200_000) return err(`文件过大（${stat.size} 字节），请分段处理`);
@@ -163,12 +153,31 @@ const readFile: ToolDef = {
       const lines = text.split(/\r?\n/);
       const offset = Math.max(0, Math.floor(Number(args.offset ?? 0)) || 0);
       const limit = Math.max(1, Math.min(MAX_READ_LINES, Math.floor(Number(args.limit ?? MAX_READ_LINES)) || MAX_READ_LINES));
-      const slice = lines.slice(offset, offset + limit);
       markRead(ctx.sessionId, p);
-      const rest = lines.length - offset - slice.length;
-      const header = `[${args.path} 共 ${lines.length} 行，返回第 ${offset + 1}-${offset + slice.length} 行]`;
-      const more = rest > 0 ? `\n…（还有 ${rest} 行，继续读请带 offset=${offset + slice.length}）` : '';
-      return ok(trunc(`${header}\n${slice.join('\n')}${more}`));
+      // 按行分页、同时受字符预算约束：装不下的行留给下一页，而不是把整页悄悄截掉。
+      // 否则头信息写着「返回第 1-1500 行」、正文却只到第 250 行，模型会以为读全了再去整文件覆盖。
+      const wanted = lines.slice(offset, offset + limit);
+      const body: string[] = [];
+      let used = 0;
+      let cutLine = false;
+      for (const line of wanted) {
+        if (used + line.length + 1 > MAX_READ_CHARS) {
+          if (body.length === 0 && line.length > MAX_READ_CHARS) {
+            // 单行就超预算（压缩过的 JS、lockfile）：只给这一行的前一段，并明说截断了
+            body.push(`${line.slice(0, MAX_READ_CHARS)}…（这一行共 ${line.length} 字符，只返回了前 ${MAX_READ_CHARS} 个）`);
+            cutLine = true;
+          }
+          break;
+        }
+        body.push(line);
+        used += line.length + 1;
+      }
+      const end = offset + body.length;
+      if (body.length === 0) return ok(`[${args.path} 共 ${lines.length} 行，offset=${offset} 已经超出文件末尾]`);
+      const rest = lines.length - end;
+      const header = `[${args.path} 共 ${lines.length} 行，返回第 ${offset + 1}-${end} 行${cutLine ? '（其中最后一行被截断）' : ''}]`;
+      const more = rest > 0 ? `\n…（还有 ${rest} 行未返回，继续读请带 offset=${end}）` : '';
+      return ok(`${header}\n${body.join('\n')}${more}`);
     } catch (e: any) {
       return err(`读取失败：${e.message}`);
     }
@@ -228,15 +237,18 @@ const readDocument: ToolDef = {
   async run(args, ctx) {
     const p = safeResolve(rootsOf(ctx), args.path ?? '');
     if (!p) return err('路径越界');
+    const secret = dataDirViolation(ctx.env.dataDir, p);
+    if (secret) return err(secret);
     if (!fs.existsSync(p)) return err('文件不存在');
     const py = process.platform === 'win32' ? 'python' : 'python3';
-    const r = spawnSync(py, ['-c', OFFICE_READ_PY, p, '120000'], {
-      encoding: 'utf8',
-      timeout: 60_000,
-      maxBuffer: 8 * 1024 * 1024,
+    // 异步跑：以前用 spawnSync，解析大文件时会把整个 server（HTTP、SSE、审批）冻住最长 60 秒
+    const r = await runCaptured(py, ['-c', OFFICE_READ_PY, p, '120000'], {
+      timeoutMs: 60_000, signal: ctx.signal, env: { PYTHONIOENCODING: 'utf-8' },
     });
-    if (r.error) return err(`需要本机 Python（含 pypdf/python-docx/openpyxl/python-pptx）：${r.error.message}`);
-    if (r.status !== 0) {
+    if (r.spawnError) return err(`需要本机 Python（含 pypdf/python-docx/openpyxl/python-pptx）：${r.spawnError}`);
+    if (r.timedOut) return err('文档解析超时（60 秒），已结束');
+    if (r.aborted) return err('已停止');
+    if (r.code !== 0) {
       const detail = (r.stderr ?? '').trim().slice(0, 600);
       return err(detail || '文档解析失败（格式不支持或缺少依赖）');
     }
@@ -260,6 +272,10 @@ const writeFile: ToolDef = {
     if (ctx.planMode) return err('计划模式：先提交计划，用户批准后再写文件');
     const p = safeResolve(rootsOf(ctx), args.path ?? '');
     if (!p) return err('路径越界：只允许写工作区内');
+    const secret = dataDirViolation(ctx.env.dataDir, p);
+    if (secret) return err(secret);
+    const shadow = shadowedProgram(ctx, p);
+    if (shadow) return err(`不允许在工作区根目录写入会遮蔽命令白名单程序的文件（${path.basename(p)} 会让后面的 ${shadow} 命令跑到别的程序上）`);
     // read-before-edit：覆盖已有文件前必须先读过，否则让模型先看清楚再改
     if (fs.existsSync(p) && !hasRead(ctx.sessionId, p)) {
       return err(`文件已存在：先 read_file 读一遍再改（避免盲写覆盖）。路径：${args.path}`);
@@ -290,53 +306,116 @@ const writeFile: ToolDef = {
 
 // ---------- 命令 ----------
 
-/** 简单分词：支持双引号/单引号包裹 */
-function tokenize(cmd: string): string[] {
-  const out: string[] = [];
-  let cur = '';
-  let quote: string | null = null;
-  for (const ch of cmd.trim()) {
-    if (quote) {
-      if (ch === quote) quote = null;
-      else cur += ch;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (/\s/.test(ch)) {
-      if (cur) out.push(cur);
-      cur = '';
-    } else cur += ch;
-  }
-  if (cur) out.push(cur);
-  return out;
+/** 各程序里「内联代码 / 注入配置」性质的参数：按前缀匹配（-pe、--print=…、-EncodedCommand 这类变体都算） */
+const DANGEROUS_FLAGS: Record<string, string[]> = {
+  node: ['-e', '--eval', '-p', '--print', '-pe', '-r', '--require', '--import', '--loader', '--experimental-loader'],
+  bun: ['-e', '--eval', '-p', '--print', '--preload'],
+  python: ['-c'],
+  py: ['-c'],
+  git: ['-c', '--config-env', '--exec-path', '--upload-pack', '-u', '--open-files-in-pager'],
+  rg: ['--pre', '--hostname-bin'],
+};
+/** 任何程序都不该出现的参数（PowerShell / cmd 式的「执行这一段」开关） */
+const GENERIC_DANGEROUS = [
+  '--eval', '--exec', '--command', '-encodedcommand', '-enc', '-encoded', '-en', '-ec', '-ep',
+  '-executionpolicy', '-execution-policy', '-file', '/c', '/k', '/e',
+];
+/** 只读型命令：给它们传工作区外的绝对路径或环境变量引用，等于绕开工作区沙箱读东西 */
+const READONLY_PROGRAMS = new Set(['ls', 'dir', 'cat', 'type', 'echo', 'rg', 'findstr', 'find', 'grep']);
+/** 会下载并执行第三方代码的写法：白名单程序里这一类一律高危 */
+const DOWNLOAD_AND_RUN: Record<string, (rest: string[]) => boolean> = {
+  npx: () => true,
+  pnpx: () => true,
+  npm: (t) => ['exec', 'x', 'npx'].includes(t[0]) || t.includes('-g') || t.includes('--global'),
+  pnpm: (t) => ['dlx', 'dx', 'exec'].includes(t[0]) || t.includes('-g') || t.includes('--global'),
+  yarn: (t) => ['dlx', 'exec', 'global'].includes(t[0]),
+  bun: (t) => ['x', 'bunx'].includes(t[0]),
+  pip: (t) => ['install', 'i'].includes(t[0]),
+  pip3: (t) => ['install', 'i'].includes(t[0]),
+  uv: (t) => ['x', 'tool', 'run', 'add'].includes(t[0]),
+  python: (t) => t.includes('-m') && t.includes('install'),
+  py: (t) => t.includes('-m') && t.includes('install'),
+};
+function flagHit(flag: string, prefixes: string[]): boolean {
+  return prefixes.some((p) => flag === p || flag.startsWith(`${p}=`));
 }
 
-const EVAL_FLAGS = /^(-e|--eval|-c|--command|--exec|\/e)$/i;
+/** cmd.exe 按 PATHEXT 先搜当前目录：这些扩展名的同名文件会遮蔽白名单程序 */
+const SHADOW_EXTS = ['com', 'exe', 'bat', 'cmd', 'vbs', 'vbe', 'js', 'jse', 'wsf', 'wsh', 'msc', 'ps1', 'psm1', 'hta', 'scr', 'pif', 'cpl', 'lnk'];
+
+/** write_file 用：这个路径直接落在命令的 cwd 里、且名字等于某个白名单程序吗？ */
+function shadowedProgram(ctx: ToolContext, abs: string): string | null {
+  const ext = path.extname(abs).slice(1).toLowerCase();
+  if (!SHADOW_EXTS.includes(ext) || !ctx.workspaceDir) return null;
+  if (path.dirname(path.resolve(abs)) !== path.resolve(ctx.workspaceDir)) return null;
+  const stem = path.basename(abs, path.extname(abs)).toLowerCase();
+  const whitelist = (ctx.settings.commandWhitelist ?? []).map((w) => w.toLowerCase());
+  return whitelist.includes(stem) ? stem : null;
+}
+
+/** run_command 用：命令的 cwd 里有没有会顶掉这个程序的同名文件？ */
+function shadowedInCwd(ctx: ToolContext, head: string): string | null {
+  if (!ctx.workspaceDir) return null;
+  try {
+    for (const e of fs.readdirSync(path.resolve(ctx.workspaceDir), { withFileTypes: true })) {
+      if (!e.isFile()) continue;
+      const ext = path.extname(e.name).slice(1).toLowerCase();
+      if (SHADOW_EXTS.includes(ext) && path.basename(e.name, path.extname(e.name)).toLowerCase() === head) return e.name;
+    }
+  } catch {
+    /* 目录读不了就不拦 */
+  }
+  return null;
+}
+
+/** 命令输出先累积、后压缩：给累积本身设个上限，别让刷屏的命令把内存吃光 */
+const MAX_CMD_OUTPUT = 500_000;
+const COMMAND_TIMEOUT_MS = 120_000;
 
 const runCommand: ToolDef = {
   name: 'run_command',
   description:
-    '在工作区目录执行一条命令（如 node script.js、git status、python main.py）。只有白名单内的程序允许执行；带 -e/-c 等直接执行代码的参数会触发人工审批。',
+    '在工作区目录执行一条命令（如 node script.js、git status、python main.py）。只有白名单内的程序允许执行；内联代码（-e/-c/-p）、管道重定向、下载执行第三方包（npx / install）都会触发人工审批。',
   risk: 'high',
   parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] },
   async run(args, ctx) {
     const cmd = String(args.command ?? '').trim();
     if (!cmd) return err('空命令');
     if (ctx.planMode) return err('计划模式：先提交计划，用户批准后再执行命令');
-    const tokens = tokenize(cmd);
+    const tokens = tokenizeCommand(cmd);
     const head = path.basename(tokens[0]).replace(/\.(exe|cmd|bat|com)$/i, '').toLowerCase();
     const whitelist = (ctx.settings.commandWhitelist ?? []).map((w) => w.toLowerCase());
     const inWhitelist = whitelist.includes(head);
-    const hasEval = tokens.some((t) => EVAL_FLAGS.test(t));
-    const pipeOrRedirect = /[|><&]|`|\$\(/.test(cmd);
+    const rest = tokens.slice(1).map((t) => t.toLowerCase());
+    const pipeOrRedirect = /[|><&`]|\$\(/.test(cmd);
+    const hasEval = rest.some((t) => flagHit(t, [...(DANGEROUS_FLAGS[head] ?? []), ...GENERIC_DANGEROUS]));
+    const shadow = shadowedInCwd(ctx, head);
+    const absOutside = rest.some((t) => /^[a-z]:[\\/]/.test(t) || /^\\\\/.test(t) || /^~[\\/]/.test(t) || /^\/(c|mnt|home|Users|var|etc|root)\//.test(t));
+    const envRef = /%[^%\s]+%/.test(cmd);
 
-    let risk: RiskLevel = 'low';
-    let reason = '';
-    if (hasEval || pipeOrRedirect) {
-      risk = 'high';
-      reason = hasEval ? '命令包含直接执行代码的参数' : '命令包含管道/重定向';
-    } else if (!inWhitelist) {
+    // 白名单不是安全边界——里面的 node / python / git / npm 本身就能执行任意代码。
+    // 中危只留给「跑工作区里的脚本」这一种形态；凡是能把任意代码塞进一条命令的写法都定高危，
+    // 这样「全权」与「自动」模式下免审批执行的只剩真正无害的那些。
+    let risk: RiskLevel;
+    let reason: string;
+    if (!inWhitelist) {
       risk = 'high';
       reason = `程序 "${head}" 不在白名单`;
+    } else if (DOWNLOAD_AND_RUN[head]?.(rest)) {
+      risk = 'high';
+      reason = '会下载并执行第三方代码（npx / 包安装器 / 全局安装）';
+    } else if (hasEval) {
+      risk = 'high';
+      reason = '命令包含直接执行代码或注入配置的参数';
+    } else if (pipeOrRedirect) {
+      risk = 'high';
+      reason = '命令包含管道/重定向';
+    } else if (shadow) {
+      risk = 'high';
+      reason = `工作区根目录里有 ${shadow}，执行的可能不是真正的 ${head}`;
+    } else if (READONLY_PROGRAMS.has(head) && (absOutside || envRef)) {
+      risk = 'high';
+      reason = '引用了工作区外的绝对路径或环境变量';
     } else {
       risk = 'medium';
       reason = `执行命令：${cmd}`;
@@ -353,44 +432,97 @@ const runCommand: ToolDef = {
       const roots = rootsOf(ctx);
       const before = snapshotWorkspaces(roots);
       const quoted = tokens.map((t) => (/[ "\t]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t)).join(' ');
-      const child = spawn(quoted, {
-        shell: true,
-        cwd: ctx.workspaceDir,
-        windowsHide: true,
-        timeout: 120_000,
-      });
+      let settled = false;
+      let child: ChildProcess | null = null;
       let out = '';
-      child.stdout.on('data', (d) => (out += d.toString()));
-      child.stderr.on('data', (d) => (out += d.toString()));
-      child.on('error', (e) => resolve(err(`启动失败：${e.message}`)));
-      child.on('close', (code) => {
+      let truncated = false;
+      const finish = (result: { ok: boolean; output: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        ctx.signal?.removeEventListener('abort', onAbort);
         try { recordCommandChanges(ctx.db, ctx.sessionId, roots, before); } catch { /* 检查点失败不影响命令结果 */ }
-        const output = trunc(out || '（无输出）');
-        resolve(code === 0 ? ok(`[退出码 0]\n${output}`) : err(`[退出码 ${code}]\n${output}`));
+        resolve(result);
+      };
+      // 「停止」与超时都要结束整棵进程树：spawn 自带的 timeout 只杀 cmd.exe，
+      // 真正的 node/npm/python 会变成孤儿继续占着 stdout，close 永远不触发。
+      const onAbort = () => {
+        killTree(child);
+        finish(err(`已停止：${cmd}`));
+      };
+      const timer = setTimeout(() => {
+        killTree(child);
+        finish(err(`执行超时（${COMMAND_TIMEOUT_MS / 1000} 秒），已结束整个进程树：${cmd}`));
+      }, COMMAND_TIMEOUT_MS);
+      try {
+        child = spawn(quoted, {
+          shell: true,
+          cwd: ctx.workspaceDir || undefined,
+          env: childEnv(), // 不把主密钥 / API Key / 本地令牌带给模型的命令
+          ...TREE_SPAWN_OPTIONS,
+        });
+      } catch (e: any) {
+        finish(err(`启动失败：${e?.message ?? e}`));
+        return;
+      }
+      const collect = (d: Buffer) => {
+        if (out.length >= MAX_CMD_OUTPUT) {
+          if (!truncated) truncated = true;
+          return;
+        }
+        out += d.toString();
+      };
+      child.stdout?.on('data', collect);
+      child.stderr?.on('data', collect);
+      child.on('error', (e) => finish(err(`启动失败：${e.message}`)));
+      child.on('close', (code) => {
+        const output = trunc(truncated ? `${out}\n…（输出过长，已截断）` : out || '（无输出）');
+        finish(code === 0 ? ok(`[退出码 0]\n${output}`) : err(`[退出码 ${code}]\n${output}`));
       });
+      ctx.signal?.addEventListener('abort', onAbort, { once: true });
+      if (ctx.signal?.aborted) onAbort();
     });
   },
 };
 
 // ---------- 网络 ----------
 
-function isBlockedHost(hostname: string): boolean {
-  const h = hostname.toLowerCase();
-  if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal')) return true;
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) {
-    const [a, b] = h.split('.').map(Number);
-    if (a === 127 || a === 10 || a === 0) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 169 && b === 254) return true;
+/** 内网 / 本机地址一律不可达。入参可以是带方括号的 IPv6（URL.hostname 的形式），也可以是裸地址 */
+export function isBlockedIp(input: string): boolean {
+  // URL.hostname 对 IPv6 会带方括号（`[::1]`），以前直接和 '::1' 比永远不命中
+  let h = input.toLowerCase().replace(/^\[|\]$/g, '');
+  if (/^::ffff:/i.test(h)) h = h.replace(/^::ffff:/i, ''); // IPv4 映射地址按 IPv4 判
+  if (h === '::1' || h === '::' || /^f[cd]/.test(h) || /^fe[89ab]/.test(h)) return true;
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (!m) return false;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  return a === 127 || a === 10 || a === 0
+    || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
+}
+
+export function isBlockedHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal') || h.endsWith('.home.arpa')) return true;
+  return isBlockedIp(h);
+}
+
+/** 把主机名解析出来再判一次：nip.io 这类服务能把任意域名指到 127.0.0.1 */
+export async function resolvesToBlocked(hostname: string): Promise<boolean> {
+  const bare = hostname.replace(/^\[|\]$/g, '');
+  if (isBlockedIp(bare)) return true;
+  try {
+    const rows = await dns.promises.lookup(bare, { all: true });
+    return rows.some((r) => isBlockedIp(r.address));
+  } catch {
+    return false; // 解析不了：让后面的 fetch 自己报错
   }
-  if (h === '::1' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) return true;
-  return false;
 }
 
 const httpFetch: ToolDef = {
   name: 'http_fetch',
-  description: 'GET 抓取一个网页/接口的文本内容（最多 256KB）。用于读取公开网页。',
+  description: 'GET 抓取一个网页/接口的文本内容（最多 256KB）。用于读取公开网页；内网、本机地址及其重定向都不可达。',
   risk: 'medium',
   parameters: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] },
   async run(args, ctx) {
@@ -402,7 +534,7 @@ const httpFetch: ToolDef = {
     }
     if (ctx.planMode) return err('计划模式：先提交计划，用户批准后再抓取外网');
     if (!/^https?:$/.test(url.protocol)) return err('只允许 http/https');
-    if (isBlockedHost(url.hostname)) return err('不允许访问内网/本机地址');
+    if (isBlockedHost(url.hostname) || await resolvesToBlocked(url.hostname)) return err('不允许访问内网/本机地址');
     const decision = await ctx.approvals.request({ signal: ctx.signal,
       sessionId: ctx.sessionId, botName: ctx.bot.name, tool: 'http_fetch', args: { url: url.toString() },
       risk: 'medium', reason: `访问外部网址：${url.hostname}`,
@@ -411,14 +543,27 @@ const httpFetch: ToolDef = {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 20_000);
     try {
-      const res = await fetch(url, {
-        signal: controller.signal,
-        headers: { 'User-Agent': 'Mozilla/5.0 (TriBot)', Accept: 'text/html,application/json,text/plain;q=0.9,*/*;q=0.5' },
-      });
+      const headers = { 'User-Agent': 'Mozilla/5.0 (TriBot)', Accept: 'text/html,application/json,text/plain;q=0.9,*/*;q=0.5' };
+      // 手动跟随重定向：每一跳都重新过内网检查。公网页面 302 到 http://127.0.0.1/ 是读内网服务的常见手法。
+      let current = url;
+      let res: Response | null = null;
+      for (let hop = 0; hop < 5; hop++) {
+        res = await fetch(current, { signal: controller.signal, redirect: 'manual', headers });
+        if (res.status < 300 || res.status >= 400) break;
+        const loc = res.headers.get('location');
+        if (!loc) break;
+        const next = new URL(loc, current);
+        if (!/^https?:$/.test(next.protocol)) return err('重定向到了非 http(s) 地址，已拒绝');
+        if (isBlockedHost(next.hostname) || await resolvesToBlocked(next.hostname)) {
+          return err(`重定向目标 ${next.hostname} 是内网/本机地址，已拒绝`);
+        }
+        current = next;
+      }
+      if (!res) return err('请求失败：没有拿到响应');
       const ct = res.headers.get('content-type') ?? '';
       if (!/text|json|xml|javascript/i.test(ct)) return ok(`[非文本内容 ${ct}]，状态 ${res.status}`);
       const text = (await res.text()).slice(0, 256 * 1024);
-      return ok(`[HTTP ${res.status}]\n${trunc(text)}`);
+      return ok(`[HTTP ${res.status}]${current !== url ? `（经重定向到 ${current.hostname}）` : ''}\n${trunc(text)}`);
     } catch (e: any) {
       return err(`请求失败：${e.message}`);
     } finally {
@@ -507,6 +652,8 @@ const assign: ToolDef = {
   },
   async run(args, ctx) {
     if (!ctx.dispatch) return err('当前环境不支持分派');
+    // 计划模式的约束靠每个工具自查；分派出去的子 Bot 不受这里限制，所以这一步必须拦
+    if (ctx.planMode) return err('计划模式：先提交计划，用户批准后再分派子任务');
     const botName = String(args.bot ?? '').trim();
     const instruction = String(args.instruction ?? '').trim();
     if (!botName || !instruction) return err('缺少 bot 或 instruction');
@@ -516,6 +663,7 @@ const assign: ToolDef = {
 };
 
 /** 展开被压缩的工具输出（安全阀，任何 Bot 都可用） */
+const EXPAND_DEFAULT = 5600;
 const expandOutput: ToolDef = {
   name: 'expand_output',
   description: '展开之前被上下文压缩的工具输出：按 id 读回全文，可用 offset/limit 分段。',
@@ -525,15 +673,16 @@ const expandOutput: ToolDef = {
     properties: {
       id: { type: 'string', description: '压缩时给出的 out_xxx' },
       offset: { type: 'number', description: '从第几个字符开始，默认 0' },
-      limit: { type: 'number', description: '最多读多少字符，默认 8000，上限 40000' },
+      limit: { type: 'number', description: `最多读多少字符，默认 ${EXPAND_DEFAULT}，上限 40000（超过压缩阈值的读回会被再次压缩）` },
     },
     required: ['id'],
   },
   async run(args, ctx) {
     const id = String(args.id ?? '').trim();
     if (!id) return err('缺少 id');
-    const r = readPackedOutput(ctx.db, ctx.sessionId, id, Number(args.offset ?? 0), Number(args.limit ?? 8000));
-    return r.ok ? ok(trunc(r.output, 40_000)) : err(r.output);
+    // 默认值要压在压缩阈值（6000）以下：以前默认 8000，读回来的结果又会被压缩并再落一次盘，模型永远只看得到头尾
+    const r = readPackedOutput(ctx.db, ctx.sessionId, id, Number(args.offset ?? 0), Number(args.limit ?? EXPAND_DEFAULT));
+    return r.ok ? ok(r.output) : err(r.output);
   },
 };
 

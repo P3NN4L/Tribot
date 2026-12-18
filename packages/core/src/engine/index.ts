@@ -1,5 +1,5 @@
 import type {
-  AppSettings, Bot, ChatMessage, ProviderId, RoutingMode, StreamEvent, TaskCard, ThinkingEffort,
+  AppSettings, Bot, ChatMessage, ModelInfo, ProviderId, RoutingMode, StreamEvent, TaskCard, ThinkingEffort,
 } from '@tribot/shared';
 import { getBot, getSetting, insertMessage, listBots } from '../db.js';
 import type { Db } from '../db.js';
@@ -8,13 +8,13 @@ import { DEFAULT_SETTINGS } from '@tribot/shared';
 import { chatStream, isFailoverWorthy, type LLMMessage } from '../llm/client.js';
 import type { ModelRegistry } from '../llm/registry.js';
 import { route } from '../router/index.js';
-import { TIER_RANK } from '../router/classify.js';
+import { classifyTask, isSmallTalk, TIER_RANK } from '../router/classify.js';
 import { recordRouteFailure, recordRouteSuccess } from '../router/health.js';
 import { meterAggregate, recordUsage } from '../quota/index.js';
 import { deepseekPeriod } from '../quota/clock.js';
 import { ApprovalService } from '../tools/approval.js';
-import { findTool, toolSchemas, type ToolContext } from '../tools/index.js';
-import { buildMessages, ensureWorkspace, maybeSummarize, resolveWorkspaces } from './memory.js';
+import { findTool, toolsForBot, toolSchemas, type ToolContext } from '../tools/index.js';
+import { buildMessages, ensureWorkspace, maybeSummarize, resolveWorkspaces, withTimestamp } from './memory.js';
 import { missingContract, roleForBotName } from '../bots/roles.js';
 import { normalizeThinking, thinkingProfile, detectThinkingTrigger, raiseEffort } from './thinking.js';
 import { packToolOutput } from './compress.js';
@@ -45,9 +45,39 @@ export interface RunOptions {
   /** 总管分派的子任务不再落用户消息 */
   persistUser?: boolean;
   depth?: number;
+  /** 无人值守（定时例程）：需要确认的操作直接拒绝，不弹审批等人 */
+  unattended?: boolean;
 }
 
-function costEstimate(provider: ProviderId, model: string, registry: ModelRegistry, input: number, output: number): number {
+/**
+ * 摘要 / 标题这类后台调用要的「最便宜的可用模型」。
+ * 同样遵守用户在设置里启用了哪些模型——否则用户停用了某家，对话内容还是会经摘要发给它。
+ */
+export function pickBackgroundModel(
+  registry: ModelRegistry,
+  settings: Pick<AppSettings, 'models'>,
+  keyedProviders: string[],
+): ModelInfo | null {
+  const enabled = settings.models?.enabled ?? null;
+  const usable = registry.allModels().filter((m) => keyedProviders.includes(m.provider) && (!enabled || enabled.includes(m.id)));
+  return usable.find((m) => m.tier === 'fast') ?? usable[0] ?? null;
+}
+
+/** 被用户中止时返回的占位消息：不落库，只是让调用方拿到一个结构完整的对象 */
+function abortedMessage(opts: RunOptions, bot: Bot): ChatMessage {
+  return {
+    id: `aborted-${Date.now().toString(36)}`,
+    sessionId: opts.sessionId,
+    role: 'assistant',
+    botId: bot.id,
+    botName: bot.name,
+    content: '（已停止）',
+    routeReason: '已停止',
+    createdAt: new Date().toISOString(),
+  } as ChatMessage;
+}
+
+export function costEstimate(provider: ProviderId, model: string, registry: ModelRegistry, input: number, output: number): number {
   if (provider !== 'deepseek') return 0; // 订阅制边际成本记 0
   const m = registry.findModel(model);
   if (!m?.pricing) return 0;
@@ -115,6 +145,14 @@ export async function runChat(ctx: EngineContext, opts: RunOptions): Promise<Cha
     .prepare("SELECT model FROM messages WHERE session_id = ? AND role = 'assistant' AND model IS NOT NULL ORDER BY created_at DESC LIMIT 1")
     .get(opts.sessionId) as { model?: string } | undefined;
 
+  // 上一轮用的是更高档位的模型、这一句又是短追问（「继续」「按方案二来」）：不低于上一轮的档位，
+  // 否则只按这半句话分类会被判成 fast 档，让轻量模型去接手一个复杂任务
+  const lastUsed = lastModelRow?.model ? registry.findModel(lastModelRow.model) : undefined;
+  const clsNow = classifyTask(opts.userText, !!opts.taskCard);
+  const carryTier = lastUsed && clsNow.tier === 'fast' && !isSmallTalk(opts.userText) && TIER_RANK[lastUsed.tier] > TIER_RANK.fast
+    ? TIER_RANK[lastUsed.tier]
+    : undefined;
+
   const decision = route(registry, {
     mode: opts.mode ?? settings.routing.mode,
     userText: opts.userText,
@@ -128,6 +166,7 @@ export async function runChat(ctx: EngineContext, opts: RunOptions): Promise<Cha
     billing: Object.fromEntries(registry.providerInfos(env).map((p) => [p.id, p.billing])),
     lastModel: lastModelRow?.model,
     enabledModels: settings.models?.enabled ?? null,
+    minTierRank: carryTier,
     // B. 管家/研究员档位上限 balanced（rank≤1）；总管/工程师/审稿人不锁
     maxTierRank: bot.name === '管家' || bot.name === '研究员' ? TIER_RANK['balanced'] : undefined,
   });
@@ -144,7 +183,7 @@ export async function runChat(ctx: EngineContext, opts: RunOptions): Promise<Cha
           model: m.id,
           messages: [
             { role: 'system', content: `${bot.systemPrompt}${profile.directive ? `\n\n${profile.directive}` : ''}` },
-            { role: 'user', content: opts.userText },
+            { role: 'user', content: withTimestamp(opts.userText) },
           ],
           temperature: profile.temperature,
           thinking: m.provider === 'glm' ? (profile.id === 'deep' ? 'enabled' : 'disabled') : undefined,
@@ -188,10 +227,16 @@ export async function runChat(ctx: EngineContext, opts: RunOptions): Promise<Cha
     db,
     { getSettings: ctx.getSettings, saveSettings: ctx.saveSettings },
     emit,
+    10 * 60_000,
+    opts.unattended,
   );
+  // 这个 Bot 被允许用哪些工具。以前只用来生成下发给模型的 schema，模型硬输出一个没授权的工具名引擎照样执行
+  const allowedTools = new Set(toolsForBot(bot).map((t) => t.name));
 
   const toolCtx: ToolContext = {
-    db, env, settings, bot,
+    db, env, bot,
+    // 设置实时读取：用户在对话进行中切到「只读」或改命令白名单，要立刻对后续工具生效
+    get settings() { return ctx.getSettings(); },
     sessionId: opts.sessionId,
     workspaceDir,
     workspaceDirs,
@@ -203,9 +248,12 @@ export async function runChat(ctx: EngineContext, opts: RunOptions): Promise<Cha
       const target = listBots(db).find((b) => b.name === botName || b.name.includes(botName));
       if (!target) return `没有叫 "${botName}" 的 Bot。可用的有：${listBots(db).map((b) => b.name).join('、')}`;
       emit({ type: 'assign', fromBot: bot.name, toBot: target.name, instruction });
+      // 子 run 与父 run 共用一条事件流：它的 start / done 不能原样透出去，否则客户端会在运行中途看到「结束」
+      const subEmit = (e: StreamEvent) => { if (e.type !== 'done' && e.type !== 'start') emit(e); };
       const sub = await runChat(ctx, {
         sessionId: opts.sessionId, botId: target.id, userText: instruction,
-        emit, signal: opts.signal, persistUser: false, depth: depth + 1,
+        emit: subEmit, signal: opts.signal, persistUser: false, depth: depth + 1,
+        plan: opts.plan, unattended: opts.unattended,
       });
       return sub.content;
     } : undefined,
@@ -238,6 +286,9 @@ export async function runChat(ctx: EngineContext, opts: RunOptions): Promise<Cha
   }
 
   const errors: string[] = [];
+  // 消息数组跨 attempt 保留：换一家模型时，前面已经执行过的工具调用和结果是真实的、有副作用的，
+  // 新模型必须看得到才不会把同一个命令再跑一遍（以前每次 attempt 都从 baseMessages 重来）
+  const messages: LLMMessage[] = structuredClone(baseMessages);
   for (let attempt = 0; attempt < decision.chain.length; attempt++) {
     const model = decision.chain[attempt];
     const apiKey = registry.apiKey(env, model.provider);
@@ -247,8 +298,13 @@ export async function runChat(ctx: EngineContext, opts: RunOptions): Promise<Cha
       reason: attempt === 0 ? decision.reason : `降级自 ${decision.chain[attempt - 1].label}：${errors[errors.length - 1] ?? ''}；${decision.reason}`,
       degraded: attempt > 0, attempt,
     });
+    if (attempt > 0) {
+      messages.push({
+        role: 'system',
+        content: `【降级说明】上一个模型（${decision.chain[attempt - 1].label}）中途失败，现在由你接手。上面的工具调用都是真实执行过的，不要重复执行；基于已有结果继续完成任务。`,
+      });
+    }
 
-    const messages: LLMMessage[] = structuredClone(baseMessages);
     let totalIn = 0, totalOut = 0, totalCached = 0, totalLatency = 0;
     // 同参数重复调用检测（对齐 DSH 的 repeat-tool-reminder：3/5/8 次时提醒，只提醒不拦截）
     const repeatCounts = new Map<string, number>();
@@ -277,6 +333,9 @@ export async function runChat(ctx: EngineContext, opts: RunOptions): Promise<Cha
         totalOut += result.usage.outputTokens;
         totalCached += result.usage.cachedTokens ?? 0;
         totalLatency += result.usage.latencyMs ?? 0;
+        if (result.finishReason === 'length') {
+          emit({ type: 'notice', level: 'warn', message: '模型输出因为长度上限被截断，这条回答可能不完整。' });
+        }
         recordUsage(db, {
           provider: model.provider, model: model.id,
           inputTokens: result.usage.inputTokens, outputTokens: result.usage.outputTokens,
@@ -308,6 +367,11 @@ export async function runChat(ctx: EngineContext, opts: RunOptions): Promise<Cha
           let outcome: { ok: boolean; output: string };
           if (!tool) {
             outcome = { ok: false, output: `未知工具：${tc.name}` };
+          } else if (tc.invalidReason) {
+            outcome = { ok: false, output: tc.invalidReason };
+          } else if (!allowedTools.has(tool.name)) {
+            // 工具白名单要在执行这一刻校验：只把它用在「生成 schema」上，模型硬输出一个名字就绕过去了
+            outcome = { ok: false, output: `工具 "${tc.name}" 不在当前 Bot 的工具白名单里（可在 Bot 设置里调整）` };
           } else {
             try {
               outcome = await tool.run(tc.args, toolCtx);
@@ -431,13 +495,19 @@ export async function runChat(ctx: EngineContext, opts: RunOptions): Promise<Cha
         db,
         sessionId: opts.sessionId,
         callCheap: async (prompt) => {
-          const fast = registry.allModels().find((m) => m.tier === 'fast' && keyedProviders.includes(m.provider))
-            ?? registry.allModels().find((m) => keyedProviders.includes(m.provider));
+          const fast = pickBackgroundModel(registry, settings, keyedProviders);
           if (!fast) return '';
           const r = await chatStream({
             provider: fast.provider, baseURL: registry.baseURL(fast.provider),
             apiKey: registry.apiKey(env, fast.provider)!, model: fast.id,
             messages: [{ role: 'user', content: prompt }],
+          });
+          // 后台调用也要记账，否则用量页看不到这部分
+          recordUsage(db, {
+            provider: fast.provider, model: fast.id,
+            inputTokens: r.usage.inputTokens, outputTokens: r.usage.outputTokens,
+            costEst: costEstimate(fast.provider, fast.id, registry, r.usage.inputTokens, r.usage.outputTokens),
+            sessionId: opts.sessionId,
           });
           return r.content;
         },
@@ -449,7 +519,7 @@ export async function runChat(ctx: EngineContext, opts: RunOptions): Promise<Cha
       // 用户点了停止：不要再走降级/换模型，直接把这一轮结束
       if (opts.signal?.aborted) {
         emit({ type: 'done' });
-        return null as unknown as ChatMessage;
+        return abortedMessage(opts, bot);
       }
       const msg = e instanceof Error ? e.message : String(e);
       errors.push(`${model.label}: ${msg}`);

@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import type {
   Approval, ApprovalScope, AppSettings, Bot, ChatMessage, ContextInsight, ModelInfo, ProviderInfo, QuotaSnapshot, RoutingMode,
   SandboxMode, Session, StreamEvent, TaskCard, ThinkingEffort, TodoItem, CheckpointInfo,
 } from '@tribot/shared';
 import { detectThinkingTrigger, raiseThinkingEffort, SKIN_PRESETS } from '@tribot/shared';
-import { api, checkHealth, getPort, setPort, streamChat, type SessionStats } from './api.js';
+import { api, checkHealth, verifyAuth, getPort, setPort, setToken, streamChat, type SessionStats } from './api.js';
+import { useAuthedImageUrl } from './hooks.js';
+import { Markdown as SafeMarkdown } from './markdown.js';
 import { BotIcon } from './botIcons.js';
 import { FilePreview, FileTree } from './files.js';
 import { BotsPanel, PluginsPanel, RoutinesPanel, SettingsPanel, SkillsPanel } from './panels.js';
@@ -56,6 +56,8 @@ function saveSessionPrefs(id: string, p: SessionPrefs): void {
 function defaultBotOf(bots: Bot[]): Bot | undefined {
   return bots.find((b) => b.name === '总管') ?? bots[0];
 }
+/** 输入框草稿在 sessionStorage 里的键（见 App 里 input 的初始化） */
+const DRAFT_KEY = 'tribot.draft';
 
 function fmtTokens(n: number): string {
   if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
@@ -225,10 +227,10 @@ function Onboarding({ onDone, onOpenSettings, onFinishFolder }: {
               <span className="empty-wordmark">TriBot</span><span className="empty-dot">.</span>
             </div>
             <h2>本地 Bot 团队工作台</h2>
-            <p>总管拆任务、专家干活，全部在你的电脑上跑，数据不出本机。</p>
+            <p>总管拆任务、专家干活，都在你的电脑上运行；会话和文件存在本地。</p>
             <ul className="onboard-list">
               <li>多家模型可以任意混用，也能自己加供应商（Kimi / OpenAI / 本地）</li>
-              <li>写文件、跑命令都要你点头，授权可撤销</li>
+              <li>跑命令、访问外网要你确认，授权可撤销；对话内容会发给你选的模型供应商</li>
               <li>每个任务有自己的文件夹，产出直接落盘</li>
             </ul>
           </>
@@ -503,6 +505,11 @@ export default function App() {
   const [connected, setConnected] = useState<boolean | null>(null);
   const [healthMsg, setHealthMsg] = useState('');
   const [portInput, setPortInput] = useState(getPort());
+  /** 服务在跑、但这个页面没有有效令牌：给出粘贴令牌的入口 */
+  const [authNeeded, setAuthNeeded] = useState(false);
+  const [tokenInput, setTokenInput] = useState('');
+  /** 本地服务的自愈状态（Electron 主进程推送：restarting / ready / failed） */
+  const [serverState, setServerState] = useState<{ state: string; attempt?: number } | null>(null);
 
   const [view, setView] = useState<View>('chat');
   const [sessions, setSessions] = useState<Session[]>([]);
@@ -607,7 +614,17 @@ export default function App() {
   }, [activeId]);
   const [errorMsg, setErrorMsg] = useState('');
 
-  const [input, setInput] = useState('');
+  // 输入框里的草稿跟着这个标签页走（sessionStorage）：本地服务重启后页面会被重新加载、
+  // Electron 里 Ctrl+R 也能重载，没发出去的内容不该因此丢掉
+  const [input, setInput] = useState(() => {
+    try { return sessionStorage.getItem(DRAFT_KEY) ?? ''; } catch { return ''; }
+  });
+  useEffect(() => {
+    try {
+      if (input) sessionStorage.setItem(DRAFT_KEY, input);
+      else sessionStorage.removeItem(DRAFT_KEY);
+    } catch { /* 存不下（太大）就算了 */ }
+  }, [input]);
   const [mode, setMode] = useState<RoutingMode>('auto');
   const [manualModel, setManualModel] = useState('');
   const [enabledModels, setEnabledModels] = useState<string[] | null>(null);
@@ -712,9 +729,22 @@ export default function App() {
   // ---------- 连接与数据加载 ----------
   const connect = useCallback(async (p?: string) => {
     if (p) setPort(p);
+    setAuthNeeded(false);
     const h = await checkHealth();
-    setConnected(!!h);
-    if (!h) setHealthMsg('连不上本地 server。如果还没启动，请运行 pnpm dev 或 pnpm dev:server');
+    if (!h) {
+      setConnected(false);
+      setHealthMsg('连不上本地 server。如果还没启动，请运行 pnpm dev 或 pnpm dev:server');
+      return null;
+    }
+    // /api/health 是免令牌的：连得上不代表这个页面能调别的接口。
+    // 令牌缺失或失效时，后面每个请求都会 401——与其让界面一片空白，不如在这里说清楚怎么办。
+    if (!(await verifyAuth())) {
+      setConnected(false);
+      setAuthNeeded(true);
+      setHealthMsg('本地服务已在运行，但这个页面没有有效的本地令牌。请从 TriBot 应用入口重新打开；调试时也可以把 daemon.json 里的 token 粘贴到下面。');
+      return null;
+    }
+    setConnected(true);
     return h;
   }, []);
 
@@ -826,14 +856,17 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // 皮肤背景图现在需要鉴权头，<img>/CSS background 带不了：先取成 blob: 地址再用
+  const skinFileUrl = useAuthedImageUrl(skin?.enabled && skin.file ? api.skinUrl(skin.file) : null);
+
   useEffect(() => {
     const root = document.documentElement;
     const preset = skin?.preset ? SKIN_PRESETS.find((p) => p.id === skin.preset) : undefined;
-    if (skin?.enabled && (skin.file || preset)) {
+    if (skin?.enabled && (skinFileUrl || preset)) {
       root.dataset.skin = 'on';
       root.style.setProperty(
         '--skin-image',
-        preset ? preset.css : `url("${api.skinUrl(skin.file)}")`,
+        preset ? preset.css : `url("${skinFileUrl}")`,
       );
       root.style.setProperty('--skin-opacity', String(skin.opacity ?? 0.32));
       root.style.setProperty('--skin-blur', `${skin.blur ?? 0}px`);
@@ -841,7 +874,35 @@ export default function App() {
       delete root.dataset.skin;
       root.style.removeProperty('--skin-image');
     }
-  }, [skin]);
+  }, [skin, skinFileUrl]);
+
+  // 本地服务崩溃后被主进程拉起：状态要让人看见。
+  // 重启完成后主进程会用新的端口与令牌重新加载这一页——重启后令牌是新生成的，
+  // 原页面上那份已经失效，不重载的话每个请求都会 401。以前主进程只管发、这里没人收。
+  useEffect(() => {
+    const onServerState = window.tribot?.onServerState;
+    if (!onServerState) return;
+    const off = onServerState((s) => {
+      if (s.state === 'ready') {
+        setServerState(null);
+        return;
+      }
+      setServerState({ state: s.state, attempt: s.attempt });
+    });
+    return () => { off(); };
+  }, []);
+
+  // 令牌中途失效（本地服务被单独重启过、而这一屏没有主进程替它重载）：别让每个请求各自报一条错，
+  // 直接回到「缺少本地令牌」那一屏，说清楚该怎么办
+  useEffect(() => {
+    const onUnauthorized = () => {
+      setConnected(false);
+      setAuthNeeded(true);
+      setHealthMsg('本地服务拒绝了请求：这个页面的本地令牌已失效（服务可能重启过）。请从 TriBot 应用入口重新打开；调试时也可以把 daemon.json 里当前的 token 粘贴到下面。');
+    };
+    window.addEventListener('tribot:unauthorized', onUnauthorized);
+    return () => window.removeEventListener('tribot:unauthorized', onUnauthorized);
+  }, []);
 
   useEffect(() => {
     const onSkin = (e: Event) => setSkin((e as CustomEvent).detail as AppSettings['skin']);
@@ -1276,12 +1337,26 @@ export default function App() {
     return (
       <div className="boot">
         <div className="boot-card">
-          <h2>🔌 未连接到 TriBot server</h2>
+          {authNeeded ? <h2>🔒 缺少本地令牌</h2> : <h2>🔌 未连接到 TriBot server</h2>}
           <p>{healthMsg}</p>
-          <div className="row">
-            <input value={portInput} onChange={(e) => setPortInput(e.target.value)} placeholder="端口" />
-            <button onClick={() => void connect(portInput)}>重试</button>
-          </div>
+          {authNeeded ? (
+            <div className="row">
+              <input
+                value={tokenInput}
+                onChange={(e) => setTokenInput(e.target.value)}
+                placeholder="本地令牌（daemon.json 里的 token）"
+                type="password"
+                autoComplete="off"
+                onKeyDown={(e) => { if (e.key === 'Enter' && tokenInput.trim()) { setToken(tokenInput.trim()); void connect(); } }}
+              />
+              <button onClick={() => { setToken(tokenInput.trim()); void connect(); }}>连接</button>
+            </div>
+          ) : (
+            <div className="row">
+              <input value={portInput} onChange={(e) => setPortInput(e.target.value)} placeholder="端口" />
+              <button onClick={() => void connect(portInput)}>重试</button>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -1328,6 +1403,14 @@ export default function App() {
   return (
     <div className={`layout ${window.tribot?.isElectron ? 'desktop' : ''}`}>
       {view !== 'chat' && <WindowControls />}
+      {/* 本地服务自愈状态：以前主进程只管发、这里没人收，重启后页面一直用旧令牌、全部 401 却没有任何提示 */}
+      {serverState && serverState.state !== 'ready' && (
+        <div className="server-banner" role="alert">
+          {serverState.state === 'restarting'
+            ? `本地服务意外退出，正在自动重启（第 ${serverState.attempt ?? 1} 次）… 重启完成后页面会自动重新连接。`
+            : '本地服务已停止，自动重启没有成功。请重启 TriBot；还没发出去的内容先复制保存。'}
+        </div>
+      )}
       {/* ===== 侧栏 ===== */}
       <aside className="sidebar">
         <div className="brand" onClick={() => setView('chat')}>
@@ -1583,23 +1666,31 @@ export default function App() {
 
             {/* 审批卡浮层 */}
             <div className="approvals">
-              {approvals.slice(0, 3).map((a) => (
-                <div key={a.id} className={`approval-card ${a.risk}`}>
-                  <div className="a-title">
-                    <b>{a.botName}</b> 请求执行 <code>{a.tool}</code>
-                    <span className={`risk-tag ${a.risk}`}>{a.risk === 'high' ? '高危' : '中危'}</span>
+              {approvals.slice(0, 3).map((a) => {
+                // 高危操作（以及 desktop 的每一次操作）只认「允许一次」：不接受本会话 / 永久授权
+                const grantable = a.risk !== 'high' && a.tool !== 'desktop';
+                return (
+                  <div key={a.id} className={`approval-card ${a.risk}`}>
+                    <div className="a-title">
+                      <b>{a.botName}</b> 请求执行 <code>{a.tool}</code>
+                      <span className={`risk-tag ${a.risk}`}>{a.risk === 'high' ? '高危' : a.risk === 'medium' ? '中危' : '低危'}</span>
+                    </div>
+                    <div className="a-reason">{a.reason}</div>
+                    <pre className="a-args">{JSON.stringify(a.args, null, 2).slice(0, 400)}</pre>
+                    <div className="a-scope-hint">
+                      {grantable
+                        ? '「本会话 / 总是允许」只对同样的操作生效（命令到「程序 + 子命令」，抓取到主机），会写进「设置 → 已授权工具」'
+                        : '高危操作每次都要确认，不提供本会话 / 永久授权'}
+                    </div>
+                    <div className="a-actions">
+                      <button className="approve" onClick={() => void decide(a.id, 'approved', 'once')}>允许一次</button>
+                      {grantable && <button onClick={() => void decide(a.id, 'approved', 'session')}>本会话</button>}
+                      {grantable && <button onClick={() => void decide(a.id, 'approved', 'always')}>总是允许</button>}
+                      <button className="deny" onClick={() => void decide(a.id, 'denied')}>拒绝</button>
+                    </div>
                   </div>
-                  <div className="a-reason">{a.reason}</div>
-                  <pre className="a-args">{JSON.stringify(a.args, null, 2).slice(0, 400)}</pre>
-                  <div className="a-scope-hint">允许一次 / 本会话 / 总是允许 —— 后两者会写进「设置 → 已授权工具」</div>
-                  <div className="a-actions">
-                    <button className="approve" onClick={() => void decide(a.id, 'approved', 'once')}>允许一次</button>
-                    <button onClick={() => void decide(a.id, 'approved', 'session')}>本会话</button>
-                    <button onClick={() => void decide(a.id, 'approved', 'always')}>总是允许</button>
-                    <button className="deny" onClick={() => void decide(a.id, 'denied')}>拒绝</button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             <div className="chat-main">
@@ -2308,7 +2399,7 @@ function StreamingBubble({ s }: { s: StreamingState }) {
 function Markdown({ text }: { text: string }) {
   return (
     <div className="md">
-      <ReactMarkdown remarkPlugins={[remarkGfm]}>{text}</ReactMarkdown>
+      <SafeMarkdown>{text}</SafeMarkdown>
     </div>
   );
 }

@@ -7,7 +7,7 @@ import readline from 'node:readline';
 const args = process.argv.slice(2);
 const cmd = args[0] || 'help';
 
-// ---------- 端口与令牌发现：--port > 环境变量 > data/daemon.json > 47615 ----------
+// ---------- 端口与令牌发现：--port > TRIBOT_PORT > data/daemon.json > 47615 ----------
 function daemonCandidates() {
   const candidates = [];
   if (process.env.TRIBOT_DATA_DIR) candidates.push(path.join(process.env.TRIBOT_DATA_DIR, 'daemon.json'));
@@ -22,50 +22,56 @@ function daemonCandidates() {
   return candidates;
 }
 
-function findPort() {
-  const pIdx = args.indexOf('--port');
-  if (pIdx >= 0 && args[pIdx + 1]) return Number(args[pIdx + 1]);
-  if (process.env.TRIBOT_PORT) return Number(process.env.TRIBOT_PORT);
+/** 端口与令牌必须出自同一份 daemon.json。以前是分开找的：目录里有两份时会拼出「A 的端口 + B 的令牌」 */
+function findDaemon() {
   for (const f of daemonCandidates()) {
     try {
       const j = JSON.parse(fs.readFileSync(f, 'utf8'));
-      if (j?.port) return j.port;
+      if (j?.port && typeof j.token === 'string') return { port: Number(j.port), token: j.token };
     } catch { /* next */ }
   }
-  return 47615;
+  return null;
 }
 
-/** B1：/api/* 需要本地令牌，从 daemon.json 取（也可用 TRIBOT_TOKEN 覆盖） */
-function findToken() {
-  if (process.env.TRIBOT_TOKEN) return process.env.TRIBOT_TOKEN.trim();
-  for (const f of daemonCandidates()) {
-    try {
-      const j = JSON.parse(fs.readFileSync(f, 'utf8'));
-      if (typeof j?.token === 'string' && j.token) return j.token;
-    } catch { /* next */ }
-  }
-  return '';
-}
-
-const PORT = findPort();
+const daemon = findDaemon();
+const pIdx = args.indexOf('--port');
+const PORT = pIdx >= 0 && args[pIdx + 1]
+  ? Number(args[pIdx + 1])
+  : process.env.TRIBOT_PORT
+    ? Number(process.env.TRIBOT_PORT)
+    : (daemon?.port ?? 47615);
+// /api/* 一律要带本地令牌：TRIBOT_TOKEN > daemon.json 里的 token
+const TOKEN = (process.env.TRIBOT_TOKEN || daemon?.token || '').trim();
 const BASE = `http://127.0.0.1:${PORT}`;
-const TOKEN = findToken();
 const AUTH = TOKEN ? { Authorization: `Bearer ${TOKEN}` } : {};
+const NO_TOKEN = '本地令牌缺失或失效：/api/* 需要 daemon.json 里的 token（或用 TRIBOT_TOKEN 指定）。令牌随 server 每次启动重新生成，确认 server 是当前这一份。';
+const UNREACHABLE = `连不上 server（${BASE}）。先启动：pnpm dev 或 pnpm dev:server；端口不对就用 --port 指定`;
 
 async function j(pathname, init) {
-  const res = await fetch(`${BASE}${pathname}`, {
-    ...init,
-    headers: { ...AUTH, 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  const hasBody = init?.body != null;
+  let res;
+  try {
+    res = await fetch(`${BASE}${pathname}`, {
+      ...init,
+      // 只在真的有请求体时才声明 JSON：没有请求体的 POST（比如 stop）带上它会被 server 当成「空 JSON」拒掉（400）
+      headers: { ...AUTH, ...(hasBody ? { 'Content-Type': 'application/json' } : {}), ...(init?.headers ?? {}) },
+    });
+  } catch {
+    throw new Error(UNREACHABLE);
+  }
+  if (!res.ok) {
+    if (res.status === 401) throw new Error(NO_TOKEN);
+    throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  }
   return res.json();
 }
 
 async function requireServer() {
   try {
-    await j('/api/health');
-  } catch {
-    console.error(`连不上 server（${BASE}）。先启动：pnpm dev 或 pnpm dev:server`);
+    // 用要令牌的 /api/status 探活：/api/health 免令牌，通了不代表后面的命令能用
+    await j('/api/status');
+  } catch (e) {
+    console.error(e?.message ?? String(e));
     process.exit(1);
   }
 }
@@ -83,16 +89,36 @@ const commands = {
   sessions            列出会话
   skills              列出已安装技能
   routines            列出定时任务
-  status              server 健康检查
+  status              server 状态（版本、端口、已配置的 Key、数据目录）
+  stop                让 server 自己收尾后退出
 
-端口发现顺序：--port > TRIBOT_PORT > data/daemon.json > 47615`);
+端口发现顺序：--port > TRIBOT_PORT > data/daemon.json > 47615
+令牌：/api/* 一律要带本地令牌。TRIBOT_TOKEN > data/daemon.json 里的 token`);
   },
 
   async status() {
-    const h = await j('/api/health');
-    console.log(`server OK  v${h.version}  http://127.0.0.1:${h.port}`);
-    console.log(`keys: glm=${h.keys.glm ? '✅' : '—'}  minimax=${h.keys.minimax ? '✅' : '—'}  deepseek=${h.keys.deepseek ? '✅' : '—'}`);
-    console.log(`数据目录：${h.dataDir}`);
+    // 版本、已配置的 Key、数据目录都在要令牌的 /api/status 里；/api/health 只剩 ok / version / port
+    const s = await j('/api/status');
+    console.log(`server OK  v${s.version}  http://127.0.0.1:${s.port}`);
+    const ids = [...['glm', 'minimax', 'deepseek'].filter((id) => id in s.keys), ...Object.keys(s.keys).filter((id) => !['glm', 'minimax', 'deepseek'].includes(id))];
+    console.log(`keys: ${ids.map((id) => `${id}=${s.keys[id] ? '✅' : '—'}`).join('  ')}`);
+    console.log(`数据目录：${s.dataDir}`);
+  },
+
+  /** 让 server 自己收尾后退出（停调度、关 MCP 子进程、删 daemon.json）。按 pid 直接杀这些都来不及做 */
+  async stop() {
+    await j('/api/shutdown', { method: 'POST' });
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      try {
+        await fetch(`${BASE}/api/health`, { signal: AbortSignal.timeout(800) });
+        await new Promise((r) => setTimeout(r, 250));
+      } catch {
+        console.log(`server 已停止（${BASE}）`);
+        return;
+      }
+    }
+    console.log(`已发出关停请求，但 8 秒内 ${BASE} 仍在应答：请确认它是不是当前这份 server。`);
   },
 
   async bots() {
@@ -202,7 +228,7 @@ async function streamChat(sessionId, content, opts = {}) {
       compareModels: opts.compare ? opts.compare.split(',').map((s) => s.trim()) : undefined,
     }),
   });
-  if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+  if (!res.ok || !res.body) throw new Error(res.status === 401 ? NO_TOKEN : `HTTP ${res.status}`);
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buf = '';

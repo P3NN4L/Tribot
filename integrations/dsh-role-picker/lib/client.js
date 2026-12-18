@@ -33,6 +33,9 @@ var NS = "tribot-role-picker";
 var zh = {
   "choose": "\u9009\u62E9\u89D2\u8272",
   "chooseAria": "\u9009\u62E9 TriBot \u89D2\u8272",
+  "lastRoleHint": "\uFF08\u4E0A\u6B21\uFF1A{role}\uFF09",
+  "chooseTitle": "\u70B9\u4E00\u4E0B\u624D\u4F1A\u628A /tribot <\u89D2\u8272> \u586B\u8FDB\u8F93\u5165\u6846\uFF1B\u4E0D\u70B9\u9009\uFF0C\u8FD9\u6761\u6D88\u606F\u5C31\u4E0D\u5E26\u89D2\u8272",
+  "lastRoleTitle": "\u4E0A\u6B21\u7528\u7684\u662F\u300C{role}\u300D\uFF0C\u4F46\u8F93\u5165\u6846\u91CC\u8FD8\u6CA1\u6709 /tribot \u524D\u7F00\uFF1A\u70B9\u4E00\u4E0B\u9009\u89D2\u624D\u4F1A\u586B\u5165\uFF0C\u53D1\u9001\u540E\u624D\u751F\u6548",
   "menuAria": "TriBot \u89D2\u8272",
   "switchAria": "\u542F\u7528\u6216\u505C\u7528 TriBot \u89D2\u8272\u9009\u62E9\uFF08\u4EC5\u5F53\u524D\u4F1A\u8BDD\uFF09",
   "statsSaved": "\u5DF2\u7701",
@@ -51,11 +54,14 @@ var zh = {
   "role.writer": "\u5199\u624B",
   "role.writer.desc": "\u4E13\u4E1A\u5199\u4F5C\uFF1A\u6587\u6863 / \u6587\u6848 / \u62A5\u544A",
   "role.team": "\u56E2\u961F",
-  "role.team.desc": "\u603B\u7BA1 \u2192 \u4E13\u5BB6 \u2192 \u5BA1\u7A3F\u4EBA"
+  "role.team.desc": "\u603B\u7BA1 \u2192 \u4E13\u5BB6 \u2192 \u5BA1\u7A3F\u4EBA\uFF1B\u81EA\u52A8\u5EFA\u5DE5\u4F5C\u6D41"
 };
 var en = {
   "choose": "Choose role",
   "chooseAria": "Choose a TriBot role",
+  "lastRoleHint": "(last: {role})",
+  "chooseTitle": "Click to pick a role; /tribot <role> is written into the draft only when you pick one",
+  "lastRoleTitle": 'Last used "{role}", but the draft has no /tribot prefix yet: pick a role to fill it in; it takes effect only after you send',
   "menuAria": "TriBot roles",
   "switchAria": "Enable or disable the TriBot role picker (this session only)",
   "statsSaved": "saved",
@@ -74,60 +80,22 @@ var en = {
   "role.writer": "Writer",
   "role.writer.desc": "Docs / copy / reports, clear and precise",
   "role.team": "Team",
-  "role.team.desc": "Dispatcher \u2192 specialist \u2192 reviewer"
+  "role.team.desc": "Dispatcher \u2192 specialist \u2192 reviewer; auto workflow"
 };
 
-// src/client/RoleDock.tsx
-var import_jsx_runtime = require("react/jsx-runtime");
-async function fetchStats() {
-  try {
-    if (typeof fetch === "undefined") return null;
-    const res = await fetch("/save-token/api/dashboard", { credentials: "same-origin" });
-    if (!res.ok) return null;
-    const j = await res.json();
-    if (!j || typeof j.reliefPct !== "number") return null;
-    return j;
-  } catch {
-    return null;
-  }
-}
-function fmtTok(n) {
-  return n >= 1e4 ? `${(n / 1e3).toFixed(1)}k` : String(Math.round(n));
-}
+// src/client/roles.ts
 var ROLES = [
-  { id: "dispatcher", canonical: "\u603B\u7BA1", emoji: "\u{1F9ED}" },
-  { id: "researcher", canonical: "\u7814\u7A76\u5458", emoji: "\u{1F50D}" },
-  { id: "engineer", canonical: "\u5DE5\u7A0B\u5E08", emoji: "\u{1F6E0}" },
-  { id: "steward", canonical: "\u7BA1\u5BB6", emoji: "\u23F0" },
-  { id: "reviewer", canonical: "\u5BA1\u7A3F\u4EBA", emoji: "\u{1F9EA}" },
-  { id: "writer", canonical: "\u5199\u624B", emoji: "\u270D\uFE0F" },
-  { id: "team", canonical: "\u56E2\u961F", emoji: "\u{1F465}" }
+  { id: "dispatcher", canonical: "\u603B\u7BA1", emoji: "\u{1F9ED}", description: "\u62C6\u89E3\u3001\u5206\u6D3E\u3001\u5408\u5E76\u3001\u9A8C\u6536" },
+  { id: "researcher", canonical: "\u7814\u7A76\u5458", emoji: "\u{1F50D}", description: "\u68C0\u7D22\u3001\u6765\u6E90\u5206\u7EA7\u3001\u4EA4\u53C9\u9A8C\u8BC1" },
+  { id: "engineer", canonical: "\u5DE5\u7A0B\u5E08", emoji: "\u{1F6E0}", description: "\u8BFB\u6539\u6587\u4EF6\u3001\u8DD1\u547D\u4EE4\u3001\u9A8C\u8BC1" },
+  { id: "steward", canonical: "\u7BA1\u5BB6", emoji: "\u23F0", description: "\u5DE1\u68C0\u3001\u9608\u503C\u5224\u7EA7\u3001\u5F02\u5E38\u7B80\u62A5" },
+  { id: "reviewer", canonical: "\u5BA1\u7A3F\u4EBA", emoji: "\u{1F9EA}", description: "\u5BF9\u6297\u5BA1\u67E5\uFF1A\u7ED3\u8BBA/\u5F15\u7528/\u8FB9\u754C" },
+  { id: "writer", canonical: "\u5199\u624B", emoji: "\u270D\uFE0F", description: "\u4E13\u4E1A\u5199\u4F5C\uFF1A\u6587\u6863 / \u6587\u6848 / \u62A5\u544A" },
+  { id: "team", canonical: "\u56E2\u961F", emoji: "\u{1F465}", description: "\u603B\u7BA1 \u2192 \u4E13\u5BB6 \u2192 \u5BA1\u7A3F\u4EBA\uFF1B\u81EA\u52A8\u5EFA\u5DE5\u4F5C\u6D41" }
 ];
-var GLOBAL_KEY = "tribot-role-picker:enabled";
 var ROLE_KEY = "tribot-role-picker:role";
-function sessionKey(sessionId) {
-  return sessionId ? `${GLOBAL_KEY}:session:${sessionId}` : GLOBAL_KEY;
-}
 function roleSessionKey(sessionId) {
   return sessionId ? `${ROLE_KEY}:session:${sessionId}` : ROLE_KEY;
-}
-function readEnabled(sessionId) {
-  try {
-    if (typeof localStorage === "undefined") return true;
-    if (sessionId) {
-      const own = localStorage.getItem(sessionKey(sessionId));
-      if (own !== null) return own !== "0";
-    }
-    return localStorage.getItem(GLOBAL_KEY) !== "0";
-  } catch {
-    return true;
-  }
-}
-function writeEnabled(sessionId, value) {
-  try {
-    localStorage.setItem(sessionKey(sessionId), value ? "1" : "0");
-  } catch {
-  }
 }
 function readRole(sessionId) {
   try {
@@ -148,18 +116,68 @@ function writeRole(sessionId, canonical) {
   } catch {
   }
 }
+function roleCommand(canonical) {
+  return `/tribot ${canonical} `;
+}
+function chooseRole(sessionId, canonical) {
+  writeRole(sessionId, canonical);
+  return roleCommand(canonical);
+}
+var PREFIX_RE = new RegExp(
+  `^/tribot(?:\\s+(?:${ROLES.map((role) => role.canonical).join("|")})(?=\\s|$))?\\s*`,
+  "u"
+);
+function applyRole(draft, command) {
+  const rest = draft.replace(PREFIX_RE, "");
+  return `${command}${rest}`.trimEnd() + " ";
+}
+
+// src/client/RoleDock.tsx
+var import_jsx_runtime = require("react/jsx-runtime");
+async function fetchStats() {
+  try {
+    if (typeof fetch === "undefined") return null;
+    const res = await fetch("/save-token/api/dashboard", { credentials: "same-origin" });
+    if (!res.ok) return null;
+    const j = await res.json();
+    if (!j || typeof j.reliefPct !== "number") return null;
+    return j;
+  } catch {
+    return null;
+  }
+}
+function fmtTok(n) {
+  return n >= 1e4 ? `${(n / 1e3).toFixed(1)}k` : String(Math.round(n));
+}
+var GLOBAL_KEY = "tribot-role-picker:enabled";
+function sessionKey(sessionId) {
+  return sessionId ? `${GLOBAL_KEY}:session:${sessionId}` : GLOBAL_KEY;
+}
+function readEnabled(sessionId) {
+  try {
+    if (typeof localStorage === "undefined") return true;
+    if (sessionId) {
+      const own = localStorage.getItem(sessionKey(sessionId));
+      if (own !== null) return own !== "0";
+    }
+    return localStorage.getItem(GLOBAL_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+function writeEnabled(sessionId, value) {
+  try {
+    localStorage.setItem(sessionKey(sessionId), value ? "1" : "0");
+  } catch {
+  }
+}
 function isPickerEnabled(sessionId) {
   return readEnabled(sessionId);
-}
-function applyRole(draft, canonical) {
-  const rest = draft.replace(/^\/tribot\s+\S+\s*/u, "");
-  return `/tribot ${canonical} ${rest}`.trimEnd() + " ";
 }
 function RoleDock(props) {
   const [open, setOpen] = (0, import_react.useState)(false);
   const sessionId = props?.sessionId;
   const [enabled, setEnabled] = (0, import_react.useState)(() => readEnabled(sessionId));
-  const [lastRole, setLastRole] = (0, import_react.useState)(() => readRole(sessionId));
   const [stats, setStats] = (0, import_react.useState)(null);
   (0, import_react.useEffect)(() => {
     let stop = false;
@@ -176,16 +194,16 @@ function RoleDock(props) {
   }, []);
   (0, import_react.useEffect)(() => {
     setEnabled(readEnabled(sessionId));
-    setLastRole(readRole(sessionId));
   }, [sessionId]);
   const draft = props?.input?.draft ?? "";
   const matched = draft.match(/^\/tribot\s+(\S+)/u);
-  const fromDraft = ROLES.find((role) => role.canonical === matched?.[1]);
-  const lastRoleState = ROLES.find((role) => role.canonical === lastRole);
-  const active = fromDraft ?? lastRoleState;
+  const active = ROLES.find((role) => role.canonical === matched?.[1]);
+  const remembered = ROLES.find((role) => role.canonical === readRole(sessionId));
   const isZh = String(props?.locale ?? (typeof navigator === "undefined" ? "" : navigator.language)).toLowerCase().startsWith("zh");
   const fallback = isZh ? zh : en;
   const t = (key) => props?.t?.(key) ?? fallback[key] ?? String(key);
+  const roleName = (roleId) => t(`role.${roleId}`);
+  const fill = (key, roleId) => t(key).replace("{role}", roleName(roleId));
   const toggleEnabled = () => {
     const next = !enabled;
     setEnabled(next);
@@ -193,14 +211,13 @@ function RoleDock(props) {
     if (next) {
       const last = readRole(sessionId);
       if (last && !(props?.input?.draft ?? "").startsWith("/tribot")) {
-        props?.inputActions?.setDraft?.(applyRole(draft, last));
+        props?.inputActions?.setDraft?.(applyRole(draft, roleCommand(last)));
       }
     }
   };
   const pick = (canonical) => {
-    writeRole(sessionId, canonical);
-    setLastRole(canonical);
-    props?.inputActions?.setDraft?.(applyRole(draft, canonical));
+    const command = chooseRole(sessionId, canonical);
+    props?.inputActions?.setDraft?.(applyRole(draft, command));
     setOpen(false);
   };
   const switchButton = /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
@@ -228,9 +245,11 @@ function RoleDock(props) {
         "aria-haspopup": "menu",
         "aria-expanded": open,
         "aria-label": t("chooseAria"),
+        title: active ? void 0 : remembered ? fill("lastRoleTitle", remembered.id) : t("chooseTitle"),
         onClick: () => setOpen((value) => !value),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: active ? `${active.emoji} ${t(`role.${active.id}`)}` : t("choose") }),
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: active ? `${active.emoji} ${roleName(active.id)}` : t("choose") }),
+          !active && remembered && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "tribot-role-last", children: fill("lastRoleHint", remembered.id) }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "tribot-role-caret", "aria-hidden": true, children: "\u25BE" })
         ]
       }
@@ -312,6 +331,11 @@ var CSS = `
 .tribot-role-caret {
   font-size: 9px;
   opacity: .55;
+}
+
+.tribot-role-last {
+  font-size: 11px;
+  opacity: .6;
 }
 
 .tribot-role-switch {
@@ -444,14 +468,6 @@ function adoptStyles() {
 
 // src/client/index.ts
 var inject = ["inputTriggers", "slots", "locale"];
-var ROLES2 = [
-  { id: "dispatcher", name: "\u603B\u7BA1", description: "\u62C6\u89E3\u3001\u5206\u6D3E\u3001\u5408\u5E76\u3001\u9A8C\u6536" },
-  { id: "researcher", name: "\u7814\u7A76\u5458", description: "\u68C0\u7D22\u3001\u6765\u6E90\u5206\u7EA7\u3001\u4EA4\u53C9\u9A8C\u8BC1" },
-  { id: "engineer", name: "\u5DE5\u7A0B\u5E08", description: "\u8BFB\u6539\u6587\u4EF6\u3001\u8DD1\u547D\u4EE4\u3001\u9A8C\u8BC1" },
-  { id: "steward", name: "\u7BA1\u5BB6", description: "\u5DE1\u68C0\u3001\u9608\u503C\u5224\u7EA7\u3001\u5F02\u5E38\u7B80\u62A5" },
-  { id: "reviewer", name: "\u5BA1\u7A3F\u4EBA", description: "\u5BF9\u6297\u5BA1\u67E5\uFF1A\u7ED3\u8BBA/\u5F15\u7528/\u8FB9\u754C" },
-  { id: "team", name: "\u56E2\u961F", description: "\u603B\u7BA1 \u2192 \u4E13\u5BB6 \u2192 \u5BA1\u7A3F\u4EBA \u6D41\u6C34\u7EBF" }
-];
 function apply(ctx) {
   adoptStyles();
   const locale = ctx.locale;
@@ -470,18 +486,21 @@ function apply(ctx) {
       candidates(session, { query }) {
         if (!isPickerEnabled(session?.sessionId)) return [];
         const q = query.trim().toLowerCase();
-        const rows = q ? ROLES2.filter(
-          (role) => role.id.includes(q) || role.name.includes(q) || role.description.includes(q)
-        ) : ROLES2;
+        const rows = q ? ROLES.filter(
+          (role) => role.id.includes(q) || role.canonical.includes(q) || role.description.includes(q)
+        ) : ROLES;
         return rows.map((role) => ({
-          name: role.name,
+          name: role.canonical,
           value: role.id,
           description: role.description
         }));
       },
-      onPick({ candidate }) {
-        const role = ROLES2.find((item) => item.id === candidate.value) ?? ROLES2[0];
-        return { text: `/tribot ${role.name} ` };
+      onPick({
+        candidate,
+        session
+      }) {
+        const role = ROLES.find((item) => item.id === candidate.value) ?? ROLES[0];
+        return { text: chooseRole(session?.sessionId, role.canonical) };
       }
     }),
     "tribot-role-picker: # source"

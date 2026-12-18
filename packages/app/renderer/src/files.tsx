@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorker from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { api } from './api.js';
+import { api, authHeaders } from './api.js';
+import { Markdown } from './markdown.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorker;
 
@@ -138,7 +137,8 @@ function PdfViewer({ url }: { url: string }) {
     setDoc(null); setPage(1); setNumPages(0); setError('');
     (async () => {
       try {
-        const res = await fetch(url);
+        // /api/sessions/:id/raw 现在需要令牌：这里必须带鉴权头（以前是裸 fetch，统一返回 401）
+        const res = await fetch(url, { headers: authHeaders() });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.arrayBuffer();
         const pdf = await pdfjsLib.getDocument({ data }).promise;
@@ -208,7 +208,7 @@ export function FilePreview({ sessionId, path, onClose }: { sessionId: string; p
         {data?.kind === 'pdf' && <PdfViewer url={api.fileUrl(sessionId, path)} />}
         {data?.kind === 'binary' && <p className="file-empty">二进制文件，暂不预览。</p>}
         {data?.kind === 'text' && ['md', 'markdown'].includes(data.ext.replace('.', '')) && (
-          <div className="md"><ReactMarkdown remarkPlugins={[remarkGfm]}>{data.text ?? ''}</ReactMarkdown></div>
+          <div className="md"><Markdown>{data.text ?? ''}</Markdown></div>
         )}
         {data?.kind === 'text' && !['md', 'markdown'].includes(data.ext.replace('.', '')) && (
           <pre className="fp-text">{data.text}</pre>

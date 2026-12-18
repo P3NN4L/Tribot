@@ -16,6 +16,8 @@ export * from './router/classify.js';
 export * from './router/index.js';
 export * from './tools/approval.js';
 export * from './tools/policy.js';
+export * from './tools/child-process.js';
+export * from './tools/path-guard.js';
 export * from './tools/index.js';
 export * from './skills/loader.js';
 export * from './bots/seed.js';

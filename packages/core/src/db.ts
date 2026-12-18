@@ -74,15 +74,29 @@ export function openDb(dataDir: string): Db {
   db.exec('PRAGMA busy_timeout = 5000;');
   db.exec('PRAGMA synchronous = NORMAL;');
   db.exec(SCHEMA);
-  // 轻量迁移：老库补列（失败说明列已存在）
-  for (const sql of [
-    'ALTER TABLE messages ADD COLUMN thinking TEXT',
-    'ALTER TABLE messages ADD COLUMN cached_tokens INTEGER',
-    'ALTER TABLE messages ADD COLUMN latency_ms INTEGER',
-    'ALTER TABLE routines ADD COLUMN offpeak_only INTEGER NOT NULL DEFAULT 0',
-    'ALTER TABLE bots ADD COLUMN thinking TEXT',
-  ]) {
-    try { db.exec(sql); } catch { /* 已存在 */ }
+  // 轻量迁移：用 user_version 记录库结构版本，老库按版本逐级补列。
+  // 每条 ALTER 都要能重复执行（列已存在会抛错，吞掉即可），这样中断后重跑不会卡住。
+  const MIGRATIONS: Array<{ version: number; statements: string[] }> = [
+    {
+      version: 1,
+      statements: [
+        'ALTER TABLE messages ADD COLUMN thinking TEXT',
+        'ALTER TABLE messages ADD COLUMN cached_tokens INTEGER',
+        'ALTER TABLE messages ADD COLUMN latency_ms INTEGER',
+        'ALTER TABLE routines ADD COLUMN offpeak_only INTEGER NOT NULL DEFAULT 0',
+        'ALTER TABLE bots ADD COLUMN thinking TEXT',
+        // 内置 Bot 的提示词指纹：'' = 用户改过、永不自动覆盖；NULL = 升级上来的老库，待 seedBots 认领
+        'ALTER TABLE bots ADD COLUMN seed_prompt_hash TEXT',
+      ],
+    },
+  ];
+  const current = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+  for (const m of MIGRATIONS) {
+    if (current >= m.version) continue;
+    for (const sql of m.statements) {
+      try { db.exec(sql); } catch { /* 已存在 */ }
+    }
+    db.exec(`PRAGMA user_version = ${m.version}`);
   }
   return db;
 }

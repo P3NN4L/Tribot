@@ -43,9 +43,12 @@ describe('shanghaiClock / deepseekPeriod', () => {
     expect(deepseekPeriod(new Date('2026-10-21T01:30:00Z'))).toBe('peak');
   });
   it('周一起点正确', () => {
-    // 2026-10-25 是周日 → 应退回 2026-10-19（周一）
+    // 2026-10-25 是周日 → 应退回 2026-10-19（周一）00:00 北京时间。
+    // 返回值是 UTC 的 ISO 字符串：usage_events.ts 存的是 `…Z` 形式，SQL 按字符串比较时两边写法必须一致
     const s = weekStartShanghai(new Date('2026-10-25T04:00:00Z'));
-    expect(s.startsWith('2026-10-19')).toBe(true);
+    expect(s).toBe('2026-10-18T16:00:00.000Z');
+    // 周一 00:00–08:00（北京时间）之间的用量不会因为字符串比较而被漏到窗口之外
+    expect('2026-10-18T17:30:00.000Z' >= s).toBe(true);
   });
   it('shanghaiClock 基本字段', () => {
     const c = shanghaiClock(new Date('2026-10-21T01:30:00Z'));

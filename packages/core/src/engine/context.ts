@@ -7,6 +7,8 @@ import { chatStream } from '../llm/client.js';
 import { toolSchemas } from '../tools/index.js';
 import { maybeSummarize, resolveWorkspaces, selectRecentHistory, systemSections } from './memory.js';
 import { sessionSaveStats } from './compress.js';
+import { costEstimate, pickBackgroundModel } from './index.js';
+import { recordUsage } from '../quota/index.js';
 
 // ===== 上下文洞察：把「这次到底发了什么给模型」算清楚 =====
 
@@ -147,8 +149,8 @@ export async function compactSession(deps: ContextDeps, sessionId: string): Prom
   const { db, env, registry } = deps;
   const keyed = registry.allProviderIds().filter((p) => !!env.keys[p]);
   if (keyed.length === 0) return { ok: false, note: '没有可用的 API Key，无法生成摘要' };
-  const fast = registry.allModels().find((m) => m.tier === 'fast' && keyed.includes(m.provider))
-    ?? registry.allModels().find((m) => keyed.includes(m.provider));
+  // 同样遵守「用户启用了哪些模型」：以前只看有没有 Key，用户停用的供应商照样会收到对话内容
+  const fast = pickBackgroundModel(registry, deps.getSettings(), keyed);
   if (!fast) return { ok: false, note: '没有可用模型' };
   const ok = await maybeSummarize({
     db,
@@ -161,6 +163,12 @@ export async function compactSession(deps: ContextDeps, sessionId: string): Prom
         apiKey: registry.apiKey(env, fast.provider)!,
         model: fast.id,
         messages: [{ role: 'user', content: prompt }],
+      });
+      recordUsage(db, {
+        provider: fast.provider, model: fast.id,
+        inputTokens: r.usage.inputTokens, outputTokens: r.usage.outputTokens,
+        costEst: costEstimate(fast.provider, fast.id, registry, r.usage.inputTokens, r.usage.outputTokens),
+        sessionId,
       });
       return r.content;
     },

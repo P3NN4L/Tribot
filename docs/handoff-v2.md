@@ -1,7 +1,7 @@
 # TriBot 交接文档（handoff-v2）
 
 > 面向新接手的开发者。目标：读完能理解整体架构、各模块职责、知道怎么启动、避开已知坑点。
-> 本文所有路径与命令均于 2026-10-29 对照仓库实际代码核验（命令与 `package.json` scripts 逐一核对，文档过时处以代码为准，差异见 §5.14）。
+> 本文所有路径与命令均于 2026-10-29 对照仓库实际代码核验（命令与 `package.json` scripts 逐一核对，文档过时处以代码为准，差异见 §5.14）；2026-11-24 按鉴权重做后的代码更新了启动、令牌、打包相关的条目。
 
 ---
 
@@ -9,7 +9,7 @@
 
 TriBot 是一个**本地 Bot 团队工作台**（类 Grok Bot：总管/研究员/工程师/管家/审稿人五个角色分工协作），同一仓库承载两种形态：
 
-1. **Agent 技能**（`SKILL.md`，仓库根目录）：纯指令型插件，装进 DSH / ZCode 等兼容 Agent 即可让单个 Agent 切换五种工作模式。零配置、无代码、无密钥。
+1. **Agent 技能**（`SKILL.md`，仓库根目录）：纯指令型插件，装进 DSH / ZCode 等兼容 Agent 即可让单个 Agent 切换六种角色模式加一个团队模式。零配置、无代码、无密钥。
 2. **桌面版**（`packages/*` monorepo）：跑在本机的 Electron 工作台，Bot 拥有真实工具（读写文件、执行命令、浏览器、桌面自动化、MCP），带审批、沙箱、检查点回滚、用量统计。数据不出本机。
 
 ### 技术栈
@@ -20,7 +20,7 @@ TriBot 是一个**本地 Bot 团队工作台**（类 Grok Bot：总管/研究员
 | 运行时 | Node.js **>= 22.5**（engines；本机实测 v24.19.0 可用；版本口径注意点见 §5.2） | `package.json` |
 | 包管理 | pnpm workspace（`packageManager: pnpm@12.6.0` 锁定） | `package.json`、`pnpm-workspace.yaml` |
 | 桌面壳 | Electron `^45.1.0`（另有 C#/Python 原生壳，见 §3） | `packages/app/package.json`、`shell/` |
-| 前端 | React 19 + Vite 8（渲染层） | `packages/app/package.json`、`packages/app/renderer/vite.config.ts` |
+| 前端 | React 19 + Vite 8（渲染层） | `packages/app/package.json`、`packages/app/renderer/vite.config.mts` |
 | 后端 | Fastify 5（REST + SSE，只绑 127.0.0.1） | `packages/server/package.json`、`packages/server/src/index.ts:1200` |
 | 存储 | Node 内置 `node:sqlite`（`DatabaseSync`），无外部数据库 | `packages/core/src/db.ts:3` |
 | 测试 | Vitest 5（仅 core / server 两个包有 test script） | 各包 `package.json` |
@@ -74,7 +74,7 @@ Tribot/
                           electron/main.ts       → build/main.cjs
                           electron/preload.ts    → build/preload.cjs
 2) fork server.cjs（随机空闲端口，注入 TRIBOT_ROOT / TRIBOT_PORT / TRIBOT_AUTOSTART=1）
-3) 起 vite 渲染层（随机端口，-c renderer/vite.config.ts）
+3) 起 vite 渲染层（随机端口，-c renderer/vite.config.mts）
 4) 等 vite 就绪 → 启动 Electron（注入 TRIBOT_DEV_URL），任一进程退出即全部收尾
 ```
 
@@ -82,7 +82,7 @@ Tribot/
 
 ```
 React 渲染层 (packages/app/renderer/src/)
-  → api.ts：HTTP + SSE 到 http://127.0.0.1:<port>（端口来自 URL ?port=，存 localStorage，兜底 47615）
+  → api.ts：HTTP + SSE 到 http://127.0.0.1:<port>（端口与令牌来自启动器给的 URL 片段 #port=…&token=…；端口存 localStorage，兜底 47615；令牌存 sessionStorage，每个请求带 Authorization）
   → Fastify server (packages/server/src/index.ts，58 条 /api/* 路由，另有 / 与 /assets/* 静态托管打包后的渲染层)
   → engine.runChat (packages/core/src/engine/index.ts)
       路由 (router/：auto | manual | failover | compare + 健康记分)
@@ -94,9 +94,9 @@ React 渲染层 (packages/app/renderer/src/)
 
 **进程与端口**：
 
-- 生产/Electron 模式：`main.ts` 拉起 `server.cjs` 子进程（`ELECTRON_RUN_AS_NODE=1`），轮询 `/api/health`，端口优先读 `data/daemon.json`，默认 47615（`TRIBOT_PORT` 可覆盖）。
-- server 启动时把 `{port, pid}` 写进 `data/daemon.json`（`packages/server/src/index.ts:1192-1223`），CLI 与 App 靠它发现端口；`EADDRINUSE` 自动 +1 重试（最多 10 次）。
-- CLI（`packages/cli/tb.mjs`）端口发现顺序：`--port` > `TRIBOT_PORT` > `data/daemon.json` > 47615，与桌面 App 共用同一个 server。
+- 生产/Electron 模式：`main.ts` 拉起 `server.cjs` 子进程（`ELECTRON_RUN_AS_NODE=1`，带 IPC 通道与 `TRIBOT_PARENT_PID`），轮询 `data/daemon.json` 并**带令牌调 `/api/status`** 确认是自己人；端口优先读 `data/daemon.json`，默认 47615（`TRIBOT_PORT` 可覆盖）。窗口从 `http://127.0.0.1:<port>/#port=…&token=…` 加载页面（开发时从 Vite 的源加载）。
+- server 启动时把 `{port, pid, token, startedAt}` 写进 `data/daemon.json`（`0600`；`packages/server/src/index.ts` 的 `startServer()`），CLI、App、原生壳靠它发现端口并取本地令牌；`EADDRINUSE` 自动 +1 重试（最多 10 次）。`/api/*` 一律要带这个令牌，机制见 `docs/security.md`。
+- CLI（`packages/cli/tb.mjs`）端口发现顺序：`--port` > `TRIBOT_PORT` > `data/daemon.json` > 47615；令牌：`TRIBOT_TOKEN` > `data/daemon.json`。与桌面 App 共用同一个 server。
 - Electron 主进程还负责：单实例锁、userData 收到 `data/electron`（避开 %APPDATA% 权限问题）、DPAPI（safeStorage）主密钥 `data/.masterkey`（AES-256-GCM 加密凭证）、无边框窗口 + 托盘常驻（`packages/app/electron/main.ts`）。渲染层与主进程之间只走窗口控制/选文件夹/读附件的 IPC 桥（`packages/app/electron/preload.ts`），业务数据全走 HTTP/SSE。
 
 ---
@@ -145,7 +145,7 @@ pnpm install
 
 ```bash
 pnpm dev            # 桌面 App：esbuild 打包 → server 子进程 + vite + Electron 一条龙
-pnpm dev:server     # 只起本地 server（默认 127.0.0.1:47615；数据目录 <项目>/data）
+pnpm dev:server     # 只起本地 server（默认 127.0.0.1:47615；数据目录 <项目>/data）。控制台会打印带本地令牌的浏览器入口地址
 pnpm test           # 全部单测（实际只有 @tribot/core、@tribot/server 有 test script，vitest run）
 pnpm typecheck      # 全仓类型检查（shared/core/server 各 tsc --noEmit；app 跑 renderer+electron 两个 tsconfig）
 ```
@@ -182,7 +182,7 @@ pnpm package:targets   # 下载站产物（win/mac/linux zip/tar.gz → site/dow
 pnpm package:native    # C# + WebView2 原生壳 → release/TriBotNative/
 ```
 
-注意：`pnpm package` 第 2/5 步内部会跑 `vite build -c renderer/vite.config.ts` 构建渲染层（`scripts/package-portable.mjs:37-49`），打包前先关掉正在运行的 TriBot（清理 release 目录失败会直接 throw）。
+注意：`pnpm package` 第 2/5 步内部会跑 `vite build -c renderer/vite.config.mts` 构建渲染层（`scripts/package-portable.mjs:37-49`），打包前先关掉正在运行的 TriBot（清理 release 目录失败会直接 throw）。
 
 ### 首次启动
 
@@ -201,18 +201,18 @@ cp SKILL.md ~/.zcode/skills/tribot/SKILL.md
 
 ## ⑤ 已知坑点（均有代码依据）
 
-1. **`pnpm dev:web` 单独跑不可用（实测）**：root script 是 `vite` 无参数，cwd 在 `packages/app`，不会加载 `renderer/vite.config.ts`（该目录无 index.html）。实测起在 5173 且 `GET /` 返回 404。要单独预览渲染层，用 `pnpm --filter @tribot/app exec vite -c renderer/vite.config.ts`（与 dev.mjs、`glm-tasks.md` 的用法一致），且通常还需 `pnpm dev:server` 提供后端；日常直接 `pnpm dev`。
-2. **node:sqlite 版本口径**：`packages/core/src/db.ts` 直接 `import { DatabaseSync } from 'node:sqlite'`，而 engines 只要求 `>=22.5`。node:sqlite 在早期 Node 22.x 小版本是实验特性、需要 `--experimental-sqlite` 才能加载（官方文档口径，本次环境无外网未能复核原始页面）；本机 Node v24.19.0 实测无 flag 直接可用。新机器建议直接上 Node 22.13+ / 24 LTS，装完先跑 `node -e "require('node:sqlite')"` 自检。
+1. **`pnpm dev:web` 只提供页面**：起 Vite 开发服务器（`renderer/vite.config.mts`，默认 5180），接口要靠 `pnpm dev:server`（它默认按 `http://127.0.0.1:5180` 放行 Vite 的源，端口不同就用 `TRIBOT_DEV_URL` 指定）。浏览器入口地址在 `pnpm dev:server` 的控制台输出里——带着本地令牌；直接打开 5180 或 47615 会因为缺令牌而全部 401。日常直接 `pnpm dev`。
+2. **node:sqlite 版本口径**：`packages/core/src/db.ts` 直接 `import { DatabaseSync } from 'node:sqlite'`，engines 要求 `>=22.13`（这个版本起不需要 `--experimental-sqlite`）。本机 Node v24.19.0 实测无 flag 直接可用。新机器建议直接上 Node 24 LTS；用 22 的话至少 22.13，装完先跑 `node -e "require('node:sqlite')"` 自检。打包原生壳时会检查当前 Node 版本，太低了直接拒绝（`runtime/node.exe` 是跟着当前 node 走的）。
 3. **文档路径漂移（以代码为准）**：`docs/tribot-desktop.md:164` 写插件源码在 `dsh-plugins/tribot-role-picker`、`:168` 写技能源文件在 `zcode-skills/tribot/SKILL.md`——两个路径都不存在；实际是 `integrations/dsh-role-picker/` 和仓库根 `SKILL.md`（`dsh-skills/README.md`、`zcode-skills/README.md` 指向正确）。tribot-desktop.md:47 写「pnpm >= 10」，仓库实际锁定 pnpm@12.6.0。
 4. **esbuild bundle 的 external 红线**：打包 server/main/preload 时必须 `external: ['electron','playwright-core','chromium-bidi','chromium-bidi/*']`——chromium-bidi 未随包安装，打进 bundle 会让 esbuild 直接解析失败（`packages/app/scripts/dev.mjs:51-53` 注释）；playwright-core 也不能 bundle（依赖自身 browsers.json），要以真实包随应用携带（`scripts/package-portable.mjs:64-68`）。
-5. **渲染层 base 必须是相对路径**：打包后是 `file://` 加载，`vite.config.ts` 在 build 模式强制 `base: './'`——注释明示否则 `/assets/*` 解析到盘符根 → 黑屏。
+5. **渲染层 base 是相对路径**：构建产物由本地 server 托管在 `http://127.0.0.1:<port>/`（开发时由 Vite 托管在另一个端口），`vite.config.mts` 在 build 模式用 `base: './'`，挂在哪个端口都能加载。配置文件是 `.mts`：Vite 8 提示未来的默认配置加载器不再接受「`.ts` + CommonJS 包」的写法。
 6. **server 根路径只托管打包产物**：`packages/server/src/index.ts:275-277` 托管 `__dirname/renderer/index.html`（即 `packages/app/build/renderer/`），没构建过会返回 404「还没有构建前端：先 pnpm package」。纯 `pnpm dev:server` 调浏览器 UI 时，要么先构建渲染层，要么走 vite 的端口。
-7. **端口行为**：默认 47615；`pnpm dev` 下 server 和 vite 都用**随机空闲端口**（dev.mjs `freePort()`），端口经 `?port=` 传给渲染层并记进 localStorage（`renderer/src/api.ts:9-16`）——所以「浏览器里打开 47615 连不上 dev 会话」是正常现象。server 被占用时自动 +1 重试并更新 daemon.json。
-8. **Windows 下 esbuild/vite 临时文件被锁**：Defender 会锁系统 TEMP 里的 esbuild 临时文件，`package-portable.mjs` 构建渲染层时把 `TEMP/TMP` 改到 `.cache/esbuild-tmp`；vite watcher 对 `*.tmp`/`*.tmpdir` 抛 EBUSY，已在 `vite.config.ts` 忽略。
-9. **`data/` 是活的状态目录**：tribot.db、凭证密文、daemon.json、日志、工作区都在里面，整体 gitignore（`.gitignore:4`）；表结构只有 `packages/core/src/db.ts` 的 `SCHEMA` 一处，改表要兼容老库（参考 `seed.ts` 和 server 里「老库设置补默认值」的写法）。
-10. **内置 Bot 提示词的升级逻辑**：`seedBots()`（`packages/core/src/bots/seed.ts`）只覆盖「以【身份】/你是「/你是 TriBot 的 开头」的历史提示词（`isOurs`），用户改过的不动；`thinking` 只补空不覆盖。改角色提示词（`bots/roles.ts`）时要理解这套迁移规则，别假设所有用户库都会跟着更新。
-11. **测试覆盖范围**：只有 `packages/core/tests/*.test.ts`（20 个文件）和 `packages/server/tests/stop.test.ts`；app/cli/shared 没有 test script，`pnpm -r --if-present test` 会静默跳过——别以为 `pnpm test` 绿了 UI 就没回归。
-12. **发布包必须排除敏感物**：`data/`、`.env`、`credentials.json` 均在 `.gitignore`；API Key 只回显尾号（`config.ts` `maskKey`），凭证 AES-256-GCM 密文 + DPAPI 主密钥（`electron/main.ts:85-107`）。排查打包产物时确认没把这些带进 `release/`。
+7. **端口与令牌**：默认 47615；`pnpm dev` 下 server 和 vite 都用**随机空闲端口**（dev.mjs `freePort()`），端口与令牌经 URL 片段 `#port=…&token=…` 传给渲染层（`renderer/src/api.ts` 的 `readLaunchParams()`）——所以「浏览器里打开 47615 连不上 dev 会话」是正常现象。server 被占用时自动 +1 重试并更新 daemon.json；server 每次启动换一个令牌，`daemon.json` 是当前这份 server 写的才算数。
+8. **Windows 下 esbuild/vite 临时文件被锁**：Defender 会锁系统 TEMP 里的 esbuild 临时文件，`package-portable.mjs` 构建渲染层时把 `TEMP/TMP` 改到 `.cache/esbuild-tmp`；vite watcher 对 `*.tmp`/`*.tmpdir` 抛 EBUSY，已在 `vite.config.mts` 忽略。
+9. **`data/` 是活的状态目录**：tribot.db、凭证密文、daemon.json、日志、工作区都在里面，整体 gitignore（`.gitignore:4`）。表结构在 `packages/core/src/db.ts`：`SCHEMA` 建新库，`MIGRATIONS`（按 `PRAGMA user_version` 逐条执行）负责老库升级——加字段、加表要写成一条迁移，别只改 `SCHEMA`；设置类老数据在 server 的 `getSettings()` 里补默认值。打包**不会**读这个目录（内置技能另见下一条）。
+10. **内置 Bot 提示词的升级逻辑**：`seedBots()`（`packages/core/src/bots/seed.ts`）按**指纹**判断（`bots.seed_prompt_hash`）：当前提示词仍等于我们最后一次写入的样子，才跟着新版角色画像更新；用户改过的不动；老库里说不清是谁改的，保守当作用户改过。`thinking` 只补空不覆盖；**工具白名单不再被重置**。界面上可以「恢复默认提示词」（`POST /api/bots/:id/reset-prompt`）。改角色提示词（`bots/roles.ts`）时要理解这套规则，别假设所有用户库都会跟着更新。
+11. **测试覆盖范围**：`packages/core/tests/*.test.ts`（22 个文件）和 `packages/server/tests/*.test.ts`（3 个：鉴权与访问边界、SSE 背压、停止）；app/cli/shared 没有 test script，`pnpm -r --if-present test` 会静默跳过——别以为 `pnpm test` 绿了 UI 就没回归。CI（`.github/workflows/ci.yml`）跑类型检查、测试、渲染层构建，并检查选角插件的 `lib/` 与源码一致。
+12. **发布包必须排除敏感物**：`data/`、`.env`、`credentials.json` 均在 `.gitignore`；API Key 只回显尾号（`config.ts` `maskKey`），凭证 AES-256-GCM 密文 + DPAPI 主密钥（`electron/main.ts`）。打包脚本不读 `data/`：内置技能只从仓库里的 `seed-skills/` 或 `TRIBOT_SEED_SKILLS_DIR` 取（以前是直接拷开发机的 `data/skills`）。排查打包产物时确认没把这些带进 `release/`。
 13. **Electron 窗口行为**：关闭窗口 = 真正退出（`main.ts:192-193` 注释：此前是隐藏到托盘，看起来像没反应，已改）；后台常驻由托盘「隐藏窗口」承担；单实例锁，第二个实例只会唤起已有窗口。
 14. **README/文档 vs 代码核对结论**：README「开发」节的 `pnpm install/test/typecheck/bench` 与根 package.json 一致 ✓；README「仓库里还有什么」的 packages 列表一致 ✓；`docs/tribot-desktop.md` 的「常用命令」表中 `pnpm cli -- chat`、`pnpm package*` 均与 scripts 一致 ✓，唯 `pnpm dev:web` 一行与实际行为不符（见坑点 1），以及坑点 3 的路径漂移。其余文档（design-system、native-shell、roles、security 等）未逐字核对，引用前建议先验证其中路径。
 

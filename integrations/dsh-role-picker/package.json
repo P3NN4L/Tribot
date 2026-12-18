@@ -1,8 +1,8 @@
 {
   "name": "dsh-tribot-team",
-  "version": "0.1.0",
+  "version": "1.5.0",
   "type": "module",
-  "description": "TriBot Bot team for DeepSeek Harness: the /tribot skill (dispatcher / researcher / engineer / steward / reviewer) plus a visible role picker in the composer.",
+  "description": "TriBot Bot team for DeepSeek Harness: the /tribot skill (dispatcher / researcher / engineer / steward / reviewer / writer, plus the team pipeline) with a visible role picker in the composer.",
   "license": "MIT",
   "author": "P3NN4L",
   "homepage": "https://github.com/P3NN4L/Tribot",
@@ -10,6 +10,10 @@
     "type": "git",
     "url": "git+https://github.com/P3NN4L/Tribot.git",
     "directory": "integrations/dsh-role-picker"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "prepublishOnly": "node build.mjs"
   },
   "keywords": [
     "dsh",

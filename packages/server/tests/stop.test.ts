@@ -120,10 +120,11 @@ describe('POST /api/sessions/:id/stop', () => {
       expect(sawToken).toBe(true);
 
       // 阶段二：stop → ok:true
+      // （server 已经在真实端口上监听了，这里走真实 HTTP：Host 校验对 inject 使用的默认 Host 不放行）
       const stopAt = Date.now();
-      const stop = await t.app.inject({ headers: H, method: 'POST', url: `/api/sessions/${sid}/stop` });
-      expect(stop.statusCode).toBe(200);
-      expect(stop.json().ok).toBe(true);
+      const stop = await fetch(`${base}/api/sessions/${sid}/stop`, { method: 'POST', headers: H });
+      expect(stop.status).toBe(200);
+      expect(((await stop.json()) as { ok: boolean }).ok).toBe(true);
 
       // 阶段三：流应在远小于自然时长（约 6s）内收尾
       let sawDone = false;

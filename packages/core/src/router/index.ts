@@ -30,6 +30,9 @@ export interface RouteContext {
   enabledModels?: string[] | null;
   /** B. 角色档位上限：管家/研究员锁 balanced 以下，防巡检烧 flagship */
   maxTierRank?: number;
+  /** 档位下限：短追问（「继续」「按方案二来」）只看这一句会被判成 fast，
+   *  但它接手的往往是上一轮的复杂任务——由调用方传入上一轮模型的档位 */
+  minTierRank?: number;
 }
 
 export interface RouteDecision {
@@ -144,7 +147,12 @@ export function route(registry: ModelRegistry, ctx: RouteContext): RouteDecision
 
   // ===== 自动路由（默认）=====
   const cls = classifyTask(ctx.userText, !!ctx.taskCard);
-  const neededRank = TIER_RANK[cls.tier];
+  let neededRank = TIER_RANK[cls.tier];
+  let carried = false;
+  if (ctx.minTierRank !== undefined && neededRank < ctx.minTierRank) {
+    neededRank = ctx.minTierRank;
+    carried = true;
+  }
   // B. 角色档位上限：超出上限的模型排除（不影响 fallback 链——fallback 也受限）
   const capped = ctx.maxTierRank !== undefined && ctx.maxTierRank > 0
     ? all.filter((m) => TIER_RANK[m.tier] <= (ctx.maxTierRank as number))
@@ -162,6 +170,7 @@ export function route(registry: ModelRegistry, ctx: RouteContext): RouteDecision
   const chain = [best, ...dedupeByProvider(scored.slice(1).map((x) => x.m)).slice(0, 2)];
 
   const bits: string[] = [cls.reason];
+  if (carried) bits.push('短追问承接上一轮的档位');
   if (ctx.lastModel && best.id === ctx.lastModel) bits.push('沿用上一轮，前缀缓存更省');
   const cooling = [...new Set(all.filter((m) => isCooling(m.provider)).map((m) => m.provider))];
   if (cooling.length > 0) bits.push(`已避开冷却中的 ${cooling.join(' / ')}`);

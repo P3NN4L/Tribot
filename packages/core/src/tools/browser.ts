@@ -2,17 +2,25 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
 import type { ToolContext, ToolDef } from './index.js';
-import { rootsOf, safeResolve } from './index.js';
+import { isBlockedHost, resolvesToBlocked, rootsOf, safeResolve } from './index.js';
+import { childEnv } from './child-process.js';
 
 // ===== 浏览器工具（playwright-core + 系统 Chrome，headless）=====
 // 设计（贴卡片「简单可靠优先」）：每次工具调用都 重新启动浏览器 → 打开上次/指定的 URL →
-// 执行动作 → 关闭浏览器。跨调用只记住 URL（lastUrl），不做常驻浏览器池、不保留会话/登录态。
+// 执行动作 → 关闭浏览器。跨调用只记住 URL（按会话隔离），不做常驻浏览器池、不保留会话/登录态。
 
-let lastUrl: string | undefined;
+/** 每个会话记住自己最后打开的 URL。以前是模块级单变量，Bot B 的 click 会落在 Bot A 刚打开的页面上 */
+const lastUrls = new Map<string, string>();
 
 /** 仅供测试重置内部状态 */
 export function __resetBrowserStateForTest(): void {
-  lastUrl = undefined;
+  lastUrls.clear();
+}
+
+/** 这个地址是不是本机 / 内网？是的话本次调用按高危处理（见 run）。
+ *  不直接拒绝：「工程师」用浏览器验证本地开发服务器是正当用法，但这类地址不该在「全权 / 自动」模式下被静默放行。 */
+async function isLocalAddress(u: URL): Promise<boolean> {
+  return isBlockedHost(u.hostname) || resolvesToBlocked(u.hostname);
 }
 
 const MAX_TEXT = 8_000;
@@ -78,30 +86,37 @@ export const browser: ToolDef = {
   async run(args, ctx: ToolContext) {
     if (ctx.planMode) return fail('计划模式：先提交计划，用户批准后再使用浏览器');
     const action = String(args.action ?? '');
+    const lastUrl = lastUrls.get(ctx.sessionId);
     let targetUrl: string;
     if (action === 'open') {
       const u = parseHttpUrl(String(args.url ?? ''));
       if (!u) return fail('open 需要 url 参数（只允许 http/https）');
       targetUrl = u.toString();
-      lastUrl = targetUrl; // 记住，供后续 text/click/screenshot
+      lastUrls.set(ctx.sessionId, targetUrl); // 记住，供后续 text/click/screenshot
     } else {
       if (!lastUrl) return fail('还没有打开任何页面：先用 browser open <url>');
       targetUrl = lastUrl;
     }
+    const target = new URL(targetUrl);
+    const local = await isLocalAddress(target);
 
+    // 等审批时用户点了「停止」：带着 signal 才能立刻退出，否则这个会话会一直挂着
     const decision = await ctx.approvals.request({
+      signal: ctx.signal,
       sessionId: ctx.sessionId,
       botName: ctx.bot.name,
       tool: 'browser',
       args: { action, url: targetUrl, selector: args.selector, path: args.path },
-      risk: 'medium',
-      reason: `浏览器 ${action}：${new URL(targetUrl).hostname}`,
+      // 本机 / 内网页面里可能有路由器管理页、无鉴权的本地服务：升为高危，永远要人确认
+      risk: local ? 'high' : 'medium',
+      reason: `浏览器 ${action}：${target.hostname}${local ? '（本机/内网地址）' : ''}`,
     });
     if (decision !== 'approved') return fail(`审批未通过（${decision === 'denied' ? '已拒绝' : '超时'}）`);
 
     let chrome;
     try {
-      chrome = await chromium.launch({ channel: 'chrome', headless: true, timeout: 20_000 });
+      // 浏览器进程不需要继承 server 的密钥与令牌
+      chrome = await chromium.launch({ channel: 'chrome', headless: true, timeout: 20_000, env: childEnv() as Record<string, string> });
     } catch (e: any) {
       return fail(`Chrome 启动失败（需要本机安装 Chrome）：${e?.message ?? e}`);
     }
@@ -164,7 +179,7 @@ export const browser: ToolDef = {
         fs.mkdirSync(path.dirname(abs), { recursive: true });
         await page.screenshot({ path: abs, fullPage: true });
         const size = fs.statSync(abs).size;
-        lastUrl = page.url(); // 点击/跳转可能改了地址，记最新的
+        lastUrls.set(ctx.sessionId, page.url()); // 点击/跳转可能改了地址，记最新的
         return ok(`截图已保存：${rel}（${(size / 1024).toFixed(1)} KB）`);
       }
 

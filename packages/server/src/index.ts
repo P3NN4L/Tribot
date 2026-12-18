@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
-import Fastify, { type FastifyInstance } from 'fastify';
+import crypto, { timingSafeEqual } from 'node:crypto';
+import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import cors from '@fastify/cors';
-import type { AppSettings, ChatRequest, StreamEvent } from '@tribot/shared';
+import type { AppSettings, ChatRequest, StatusInfo, StreamEvent } from '@tribot/shared';
 import { DEFAULT_SETTINGS } from '@tribot/shared';
 import {
   DEFAULT_MODELS, ModelRegistry, PROVIDER_DEFS, RoutineScheduler, applyCredentials, buildContextInsight,
@@ -18,10 +18,43 @@ import {
   summarizeSessionUsage, PROVIDER_PRESETS,
   withGrant, withoutGrant, type ContextDeps, type CredentialId, type CredentialView, type CredentialsFile,
   type EngineContext,
+  NEVER_GRANTABLE, costEstimate, deleteSessionCheckpoints, isBlockedHost, pickBackgroundModel, realContained, recordUsage, resetBotPrompt,
+  resolvesToBlocked,
 } from '@tribot/core';
 import type { ProviderId } from '@tribot/shared';
+import { EventStreamQueue } from './sse.js';
 
 const VERSION = '0.1.0';
+
+/** 不需要令牌的路由。按「路由模式」匹配，而不是原始 URL——原始 URL 可以被百分号编码。 */
+const PUBLIC_ROUTES = new Set(['/', '/assets/*', '/api/health']);
+/** 回环主机名（可选端口）：Host 头白名单与开发地址校验共用 */
+const LOOPBACK_HOST = /^(localhost|127\.0\.0\.1|\[::1\])(?::(\d{1,5}))?$/i;
+const TOKEN_MIN_LENGTH = 32;
+
+/** 开发模式下渲染层的源（Vite 所在的回环端口），用于 CORS 放行和打印浏览器入口。
+ *  打包版一律不认这个变量：否则只要往环境里塞一个地址，就能让别的页面跨域调通 /api/*。 */
+function devOriginFrom(raw: string | undefined, packaged: boolean): string | null {
+  const v = (raw ?? '').trim();
+  if (!v || packaged) return null;
+  try {
+    const u = new URL(v);
+    return LOOPBACK_HOST.test(u.host) ? u.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+function bearerOf(req: FastifyRequest): string {
+  const header = String(req.headers.authorization ?? '');
+  return header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
+}
+
+/** 恒定时间比较；长度不同直接判否 */
+function tokenMatches(presented: string, expected: Buffer): boolean {
+  const b = Buffer.from(presented);
+  return b.length === expected.length && timingSafeEqual(b, expected);
+}
 
 /** 用表单里（可能还没保存）的值测一次连通性 */
 async function testCredential(
@@ -93,34 +126,64 @@ export interface TriBotApp {
   app: FastifyInstance;
   ctx: EngineContext;
   scheduler: RoutineScheduler;
-  /** 本地访问令牌：所有 /api/* 必须携带（/api/health 例外，供端口发现） */
+  /** 本地访问令牌：除 /、/assets/*、/api/health 外一律要求携带 */
   token: string;
+  /** 掐掉所有进行中的对话与例程（关停时用，让 SSE 长连接尽快收尾） */
+  abortAll: () => void;
 }
 
-/** 组装全部路由（不监听端口；Electron 内嵌 / 独立进程都可用） */
-export async function buildTriBot(): Promise<TriBotApp> {
+/** 组装全部路由（不监听端口；Electron 内嵌 / 独立进程都可用）。
+ *  onShutdown：POST /api/shutdown 被调用时触发，只有独立进程（startServer）会提供。 */
+export async function buildTriBot(
+  options: { rendererRoot?: string; onShutdown?: () => void } = {},
+): Promise<TriBotApp> {
   const env = loadEnv();
   fs.mkdirSync(env.dataDir, { recursive: true });
   const db = openDb(env.dataDir);
   seedBots(db);
 
-  // ===== B1 本地访问令牌 + 来源白名单 =====
-  // server 只监听 127.0.0.1，但浏览器里任意网页也能向本机发起请求；
-  // 因此：① CORS 只放行本机来源；② /api/* 必须带令牌（health 例外，供端口发现）。
+  // ===== 本地访问令牌 + 来源白名单 =====
+  // server 只监听 127.0.0.1，但浏览器里任意网页也能向本机发起请求（跨域 fetch、表单、DNS rebinding）。
+  // 三道闸缺一不可：
+  //   ① Host 头必须是「回环主机名 + 本端口」。否则攻击者把自己的域名解析到 127.0.0.1，
+  //      页面就和 server 同源了，令牌与 CORS 都形同虚设；
+  //   ② CORS 只认 server 自己的源（开发模式额外放行 Vite 的源）。
+  //      不再放行 Origin: null（任何网站的沙箱 iframe 都是这个来源）和任意回环端口；
+  //   ③ 除 /、/assets/*、/api/health 外一律要求 Bearer 令牌，并且按「路由模式」判断——
+  //      原始 URL 可以被百分号编码（/%61pi/…），而路由匹配前会先解码。
+  // 令牌不再注入 HTML：由启动器（Electron / 原生壳 / 开发脚本）从 daemon.json 读出，经 URL fragment 交给页面。
   const token = (process.env.TRIBOT_TOKEN ?? '').trim() || crypto.randomBytes(24).toString('hex');
+  if (token.length < TOKEN_MIN_LENGTH) {
+    throw new Error(`TRIBOT_TOKEN 至少需要 ${TOKEN_MIN_LENGTH} 个字符（留空则每次启动随机生成）`);
+  }
+  const tokenBuf = Buffer.from(token);
 
-  /** 只认本机来源：127.0.0.1 / localhost / [::1]，以及 file:// 的 null */
+  const app = Fastify({ logger: false, bodyLimit: 8 * 1024 * 1024 });
+  // 每个会话正在跑的运行：用户对话与定时例程共用这张表，用于「停止」和防止同一会话并发
+  const activeChats = new Map<string, AbortController>();
+
+  /** 实际监听的端口：还没 listen 时退回配置里的端口 */
+  const listeningPort = (): number => {
+    const addr = app.server.address();
+    return addr && typeof addr === 'object' ? addr.port : env.port;
+  };
+  /** server 自己的源（三种回环写法都算） */
+  const loopbackOrigins = (): Set<string> => {
+    const port = listeningPort();
+    return new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`, `http://[::1]:${port}`]);
+  };
+  const devOrigin = devOriginFrom(process.env.TRIBOT_DEV_URL, env.packaged);
+  /** 没带 Origin 的请求（同源 GET、CLI、curl）不涉及 CORS；带了就必须是允许的来源 */
   const isLocalOrigin = (origin?: string | null): boolean => {
-    if (!origin) return true; // 同源或非浏览器客户端（CLI/curl）
-    if (origin === 'null') return true; // file://（Electron/原生壳），仍需令牌
-    try {
-      const u = new URL(origin);
-      const host = u.hostname;
-      return (host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]')
-        && (u.protocol === 'http:' || u.protocol === 'https:');
-    } catch {
-      return false;
-    }
+    if (!origin) return true;
+    return loopbackOrigins().has(origin) || (devOrigin !== null && origin === devOrigin);
+  };
+  const isAllowedHost = (hostHeader: string): boolean => {
+    const m = LOOPBACK_HOST.exec(hostHeader.trim());
+    if (!m) return false;
+    // 还没监听端口时只可能有进程内的 inject 调用（测试），这时没有真实 socket，只校验主机名
+    if (app.server.address() == null) return true;
+    return m[2] === undefined || Number(m[2]) === listeningPort();
   };
 
   // 老库里的设置可能缺新字段：读的时候统一补齐默认值，避免「没配过 sandbox」被当成全权
@@ -189,6 +252,17 @@ export async function buildTriBot(): Promise<TriBotApp> {
   const contextDeps: ContextDeps = { db, env, registry, getSettings };
 
   const scheduler = new RoutineScheduler(ctx, {
+    // 例程与用户对话共用 activeChats：登记之后「停止」对例程生效，同一会话也不会并发
+    beginRun: (r) => {
+      if (activeChats.has(r.sessionId)) return null; // 用户正在和这个会话对话，本次跳过
+      const controller = new AbortController();
+      activeChats.set(r.sessionId, controller);
+      return controller.signal;
+    },
+    endRun: (r, signal) => {
+      const cur = activeChats.get(r.sessionId);
+      if (cur && cur.signal === signal) activeChats.delete(r.sessionId);
+    },
     onRunEnd: (r, status, summary) => {
       try {
         db.prepare('INSERT INTO messages(id, session_id, role, content, created_at) VALUES(?,?,?,?,?)')
@@ -199,23 +273,22 @@ export async function buildTriBot(): Promise<TriBotApp> {
   });
   scheduler.start();
 
-  const app = Fastify({ logger: false, bodyLimit: 8 * 1024 * 1024 });
-  // 每个会话正在跑的聊天；用于「停止」和防止同一会话并发
-  const activeChats = new Map<string, AbortController>();
   await app.register(cors, {
     origin: (origin, cb) => cb(null, isLocalOrigin(origin)),
     credentials: false,
   });
 
-  // 令牌校验：/api/* 除 health 外一律要求 Bearer 或 ?token=
+  // 鉴权钩子。顺序：Host → 预检 → 公开路由 → 令牌
   app.addHook('onRequest', async (req, reply) => {
-    const url = req.raw.url ?? '';
-    if (!url.startsWith('/api/')) return; // 静态资源（UI 外壳）无需令牌
-    if (url === '/api/health' || url.startsWith('/api/health?')) return; // 端口发现/健康检查
-    const header = String(req.headers.authorization ?? '');
-    const bearer = header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
-    const q = (req.query as { token?: string } | undefined)?.token;
-    if (bearer === token || q === token) return;
+    // ① 防 DNS rebinding：Host 不是「回环主机名 + 本端口」一律拒绝
+    if (!isAllowedHost(String(req.headers.host ?? ''))) {
+      return reply.code(403).send({ error: '拒绝：Host 不是本机回环地址' });
+    }
+    // 预检请求不带业务头，由上面的 CORS 插件按来源决定是否放行
+    if (req.method === 'OPTIONS') return;
+    // ③ 未匹配到任何路由的请求（404）没有路由模式：按需要令牌处理，顺带不再对外暴露路由是否存在
+    if (PUBLIC_ROUTES.has(req.routeOptions?.url ?? '')) return;
+    if (tokenMatches(bearerOf(req), tokenBuf)) return;
     return reply.code(401).send({ error: '未授权：缺少或错误的本地令牌' });
   });
 
@@ -223,20 +296,8 @@ export async function buildTriBot(): Promise<TriBotApp> {
 
   // 会话标题 sidecar：首轮后用一个便宜模型总结，不写回聊天记录
   const titleInFlight = new Set<string>();
-  const pickTitleModel = () => {
-    const ids = registry.allProviderIds().filter((p) => !!env.keys[p] && registry.modelsOfProvider(p).length > 0);
-    const order = ['glm', 'minimax', 'deepseek', 'kimi', 'openai'];
-    ids.sort((a, b) => {
-      const ia = order.indexOf(a); const ib = order.indexOf(b);
-      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
-    });
-    for (const id of ids) {
-      const models = registry.modelsOfProvider(id);
-      const m = models.find((x) => x.tier === 'fast') ?? models.find((x) => x.tier === 'balanced') ?? models[0];
-      if (m) return m;
-    }
-    return null;
-  };
+  /** 标题生成用的「最便宜的可用模型」：同样遵守用户启用了哪些模型，不把对话内容发给已停用的供应商 */
+  const pickTitleModel = () => pickBackgroundModel(registry, getSettings(), registry.allProviderIds().filter((p) => !!env.keys[p]));
   const generateSessionTitle = async (id: string): Promise<{ generated: boolean; title: string }> => {
     const row = db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as any;
     if (!row) return { generated: false, title: '' };
@@ -275,6 +336,13 @@ export async function buildTriBot(): Promise<TriBotApp> {
         thinking: model.provider === 'glm' ? 'disabled' : undefined,
         timeoutMs: 25_000,
       });
+      // 后台调用也记账（以前摘要与标题的用量在用量页上看不到）
+      recordUsage(db, {
+        provider: model.provider, model: model.id,
+        inputTokens: r.usage.inputTokens, outputTokens: r.usage.outputTokens,
+        costEst: costEstimate(model.provider, model.id, registry, r.usage.inputTokens, r.usage.outputTokens),
+        sessionId: id,
+      });
       let title = String(r.content || '').trim();
       try {
         const parsed = JSON.parse(title);
@@ -302,7 +370,7 @@ export async function buildTriBot(): Promise<TriBotApp> {
 
   // ---------- 基础 ----------
   // 生产模式：直接托管打包好的前端（原生壳/浏览器都能用 http://127.0.0.1:<port>/ 打开）
-  const rendererRoot = path.join(__dirname, 'renderer');
+  const rendererRoot = options.rendererRoot ?? path.join(__dirname, 'renderer');
   const MIME: Record<string, string> = {
     '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
     '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.jpg': 'image/jpeg',
@@ -312,11 +380,19 @@ export async function buildTriBot(): Promise<TriBotApp> {
   app.get('/', async (_req, reply) => {
     const file = path.join(rendererRoot, 'index.html');
     if (!fs.existsSync(file)) return reply.code(404).send({ error: '还没有构建前端：先 pnpm package' });
-    // 注入本地令牌，供浏览器/原生壳的 UI 调用 /api/*
-    let html = fs.readFileSync(file, 'utf8');
-    const inject = `<script>window.__TRIBOT_TOKEN__=${JSON.stringify(token)};</script>`;
-    html = html.includes('</head>') ? html.replace('</head>', `${inject}</head>`) : inject + html;
-    return reply.header('Cache-Control', 'no-store').type('text/html; charset=utf-8').send(html);
+    // 这里不再把令牌注入 HTML。以前的做法是写一段内联 <script>window.__TRIBOT_TOKEN__=…</script>：
+    //   ① 页面自己的 CSP 是 default-src 'self'，内联脚本会被浏览器直接拦掉，
+    //      原生壳和浏览器模式下 window.__TRIBOT_TOKEN__ 永远是 undefined，整个应用全是 401；
+    //   ② / 不需要令牌就能取到，等于把令牌发给任何能读到这个响应的页面。
+    // 现在由启动器从 daemon.json 取令牌，经 URL fragment（#token=…）交给页面；fragment 不进 Referer 与访问日志。
+    return reply
+      .header('Cache-Control', 'no-store')
+      // 带「批准」按钮的界面不能被别的站点内嵌（点击劫持）
+      .header('X-Frame-Options', 'DENY')
+      .header('Content-Security-Policy', "frame-ancestors 'none'")
+      .header('Referrer-Policy', 'no-referrer')
+      .type('text/html; charset=utf-8')
+      .send(fs.readFileSync(file));
   });
   app.get('/assets/*', async (req, reply) => {
     const rel = String((req.params as Record<string, string>)['*'] ?? '');
@@ -324,16 +400,91 @@ export async function buildTriBot(): Promise<TriBotApp> {
     if (!abs.startsWith(path.resolve(rendererRoot, 'assets') + path.sep) || !fs.existsSync(abs)) {
       return reply.code(404).send({ error: 'not found' });
     }
-    return reply.header('Cache-Control', 'no-store').type(MIME[path.extname(abs).toLowerCase()] ?? 'application/octet-stream').send(fs.readFileSync(abs));
+    return reply
+      .header('Cache-Control', 'no-store')
+      .header('X-Content-Type-Options', 'nosniff')
+      .type(MIME[path.extname(abs).toLowerCase()] ?? 'application/octet-stream')
+      .send(fs.readFileSync(abs));
   });
 
+  /** 免令牌：只给端口发现需要的最小信息 */
   app.get('/api/health', async () => ({
     ok: true,
     version: VERSION,
-    port: (globalThis as any).__tribotPort ?? env.port,
-    keys: Object.fromEntries(registry.allProviderIds().map((id) => [id, !!env.keys[id]])),
+    port: listeningPort(),
+  }));
+
+  /** 需要令牌的本机状态（CLI `tb status`、排障）。
+   *  数据目录的绝对路径和「哪些供应商配了 Key」以前放在免令牌的 /api/health 里，任何本机进程都能读。 */
+  app.get('/api/status', async (): Promise<StatusInfo> => ({
+    version: VERSION,
+    port: listeningPort(),
+    keys: Object.fromEntries(registry.allProviderIds().map((id) => [id, !!env.keys[id]])) as StatusInfo['keys'],
     dataDir: env.dataDir,
   }));
+
+  /** 让 server 自己收尾并退出（原生壳、CLI 关停时用；需要令牌）。
+   *  直接 kill 进程的话，调度器、MCP 子进程、正在跑的命令都来不及收，daemon.json 也会留在盘上。 */
+  app.post('/api/shutdown', async (_req, reply) => {
+    if (!options.onShutdown) return reply.code(501).send({ error: '这个 server 不是独立进程，不支持远程关停' });
+    // 先把响应发出去再开始关：close 会掐断还在途的连接
+    setTimeout(options.onShutdown, 50);
+    return { ok: true };
+  });
+
+  /** 外部图片代理（需要令牌）。页面 CSP 不允许直接连外部站点加载图片：那会暴露用户的 IP，
+   *  也是一条隐蔽的外带通道（把内容编码进图片 URL 发出去）。
+   *  Markdown 里的外部图片默认不加载，用户点击后才经这里取回；每一跳重定向都过内网检查。 */
+  app.get('/api/img', async (req, reply) => {
+    let first: URL;
+    try { first = new URL(String((req.query as { url?: string })?.url ?? '')); } catch {
+      return reply.code(400).send({ error: 'url 无效' });
+    }
+    if (!/^https?:$/.test(first.protocol)) return reply.code(400).send({ error: '只支持 http/https 图片' });
+    if (isBlockedHost(first.hostname) || await resolvesToBlocked(first.hostname)) {
+      return reply.code(403).send({ error: '不允许取本机 / 内网地址的图片' });
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      let current = first;
+      let res: Response | null = null;
+      for (let hop = 0; hop < 4; hop++) {
+        res = await fetch(current, {
+          signal: controller.signal,
+          redirect: 'manual',
+          headers: { 'User-Agent': 'Mozilla/5.0 (TriBot)', Accept: 'image/avif,image/webp,image/png,image/*;q=0.8,*/*;q=0.3' },
+        });
+        if (res.status < 300 || res.status >= 400) break;
+        const loc = res.headers.get('location');
+        if (!loc) break;
+        const next = new URL(loc, current);
+        if (!/^https?:$/.test(next.protocol) || isBlockedHost(next.hostname) || await resolvesToBlocked(next.hostname)) {
+          return reply.code(403).send({ error: '图片重定向到了不允许的地址' });
+        }
+        current = next;
+      }
+      if (!res) return reply.code(502).send({ error: '没有拿到图片' });
+      if (!res.ok) return reply.code(502).send({ error: `图片源返回 HTTP ${res.status}` });
+      const type = res.headers.get('content-type') ?? '';
+      // SVG 是 XML 文档、可以带脚本，不代理；只转位图
+      if (!/^image\//i.test(type) || /svg/i.test(type)) return reply.code(415).send({ error: '不是可显示的位图图片' });
+      const declared = Number(res.headers.get('content-length') ?? '0');
+      if (declared > 8 * 1024 * 1024) return reply.code(413).send({ error: '图片超过 8MB' });
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > 8 * 1024 * 1024) return reply.code(413).send({ error: '图片超过 8MB' });
+      return reply
+        .header('Content-Type', type)
+        .header('Cache-Control', 'no-store')
+        .header('X-Content-Type-Options', 'nosniff')
+        .header('Content-Security-Policy', "default-src 'none'; sandbox")
+        .send(buf);
+    } catch {
+      return reply.code(502).send({ error: '图片获取失败' });
+    } finally {
+      clearTimeout(timer);
+    }
+  });
 
   app.get('/api/providers', async () => ({
     providers: registry.providerInfos(env),
@@ -535,9 +686,16 @@ export async function buildTriBot(): Promise<TriBotApp> {
       : meta.workspace ? [meta.workspace] : [];
     return [...new Set(raw.map((p) => path.resolve(String(p))))].filter((p) => fs.existsSync(p) && fs.statSync(p).isDirectory());
   };
+  /** 目标是否落在会话的工作区内：词法 + 真实路径双重校验。
+   *  以前只做字面前缀比较，工作区里一个指向外部的 junction（符号链接）就能读到工作区外的文件。
+   *  实现与模型工具、检查点恢复共用同一份（realContained 会向上找到最近的存在祖先再 realpath）。 */
   const withinRoots = (roots: string[], target: string): boolean => {
     const t = path.resolve(target);
-    return roots.some((r) => t === r || t.startsWith(r + path.sep));
+    const lexical = roots.some((r) => {
+      const rel = path.relative(path.resolve(r), t);
+      return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+    });
+    return lexical && realContained(roots.map((r) => path.resolve(r)), t);
   };
 
   app.get('/api/sessions/:id/files', async (req, reply) => {
@@ -602,15 +760,18 @@ export async function buildTriBot(): Promise<TriBotApp> {
     if (!st || !st.isFile()) return reply.code(404).send({ error: '文件不存在' });
     if (st.size > 30_000_000) return reply.code(413).send({ error: '文件超过 30MB' });
     const ext = path.extname(target).toLowerCase();
-    const mime: Record<string, string> = {
+    // 允许内联（浏览器直接渲染）的只有 PDF 与位图。SVG / HTML / Markdown 一律当附件下载：
+    // 页面现在与 server 同源，工作区里的一个 SVG 若被当文档内联执行，就能读到这个源的会话存储
+    const inlineMime: Record<string, string> = {
       '.pdf': 'application/pdf',
       '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
-      '.webp': 'image/webp', '.gif': 'image/gif', '.svg': 'image/svg+xml',
-      '.txt': 'text/plain; charset=utf-8', '.md': 'text/plain; charset=utf-8',
+      '.webp': 'image/webp', '.gif': 'image/gif',
     };
+    const inline = inlineMime[ext];
     return reply
-      .header('Content-Type', mime[ext] ?? 'application/octet-stream')
-      .header('Content-Disposition', 'inline')
+      .header('Content-Type', inline ?? 'application/octet-stream')
+      .header('Content-Disposition', inline ? 'inline' : 'attachment')
+      .header('X-Content-Type-Options', 'nosniff')
       .header('Cache-Control', 'no-store')
       .send(fs.createReadStream(target));
   });
@@ -688,10 +849,17 @@ export async function buildTriBot(): Promise<TriBotApp> {
 
     const messages = db.prepare('DELETE FROM messages WHERE session_id = ?').run(id).changes;
     const outputs = db.prepare('DELETE FROM tool_outputs WHERE session_id = ?').run(id).changes;
+    // 检查点以前不随会话删除（里面是文件的完整旧内容），永久残留在数据库里
+    deleteSessionCheckpoints(db, id);
     db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
     db.prepare('UPDATE routines SET enabled = 0 WHERE session_id = ?').run(id);
     const next = dropSessionGrants(getSettings(), id);
     if (next !== getSettings()) saveSettings(next);
+    // 落盘的工具输出全文（可能含命令输出里的敏感内容）也一起删
+    const outputsDir = path.resolve(path.join(env.dataDir, 'tool-outputs'), id);
+    if (outputsDir.startsWith(path.resolve(path.join(env.dataDir, 'tool-outputs')) + path.sep)) {
+      try { fs.rmSync(outputsDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
 
     // 只删我们自己管的目录（data/tasks 下）；用户指向的项目目录绝不碰
     let removedDir: string | null = null;
@@ -739,37 +907,12 @@ export async function buildTriBot(): Promise<TriBotApp> {
         ? { 'Access-Control-Allow-Origin': req.headers.origin, Vary: 'Origin' }
         : {}),
     });
-    // R3：SSE 写队列 + 背压。慢客户端不再让 token 无界堆积在内存里。
-    let doneSent = false;
-    let writing = false;
-    const outQueue: string[] = [];
-    const MAX_OUT_QUEUE = 1000;
-    const pump = () => {
-      if (writing) return;
-      writing = true;
-      try {
-        while (outQueue.length > 0) {
-          const chunk = outQueue.shift()!;
-          if (!raw.write(chunk)) return; // 缓冲满：等 drain 再继续
-        }
-      } catch {
-        /* 已断开 */
-      } finally {
-        writing = false;
-      }
-    };
-    raw.on('drain', () => { writing = false; pump(); });
-    const enqueue = (chunk: string) => {
-      if (outQueue.length >= MAX_OUT_QUEUE) return; // 超限丢弃新内容，避免内存无界增长
-      outQueue.push(chunk);
-      pump();
-    };
-    const send = (e: StreamEvent) => {
-      if (e.type === 'done') doneSent = true;
-      enqueue(`data: ${JSON.stringify(e)}\n\n`);
-    };
+    // SSE 写队列 + 背压（见 sse.ts）。slow client 不再让 token 无界堆积在内存里；
+    // 终止事件永远入队、等队列写完才关连接。
+    const stream = new EventStreamQueue(raw);
+    const send = (e: StreamEvent) => stream.send(e);
     const heartbeat = setInterval(() => {
-      enqueue(': ping\n\n');
+      stream.enqueue(': ping\n\n');
     }, 15_000);
     const controller = new AbortController();
     activeChats.set(body.sessionId, controller);
@@ -793,11 +936,10 @@ export async function buildTriBot(): Promise<TriBotApp> {
       if (!controller.signal.aborted) send({ type: 'error', message: String(e?.message ?? e) });
     } finally {
       // R7：无论走哪条路径，保证恰好一个终止事件
-      if (!doneSent) send({ type: 'done' });
+      if (!stream.doneSent) send({ type: 'done' });
       if (activeChats.get(body.sessionId) === controller) activeChats.delete(body.sessionId);
       clearInterval(heartbeat);
-      // 给队列一点时间把尾部事件刷出去再关连接
-      setTimeout(() => { try { raw.end(); } catch { /* ignore */ } }, 30);
+      stream.end();
     }
   });
 
@@ -836,7 +978,18 @@ export async function buildTriBot(): Promise<TriBotApp> {
       b.modelPref === undefined ? (cur.modelPref ?? null) : (b.modelPref || null),
       b.thinking === undefined ? (cur.thinking ?? null) : (b.thinking || null), id,
     );
+    // 用户在界面上改了内置 Bot 的提示词：记下来，以后启动时不再用新版角色画像覆盖它
+    if (cur.builtin && b.systemPrompt !== undefined && b.systemPrompt !== cur.systemPrompt) {
+      db.prepare("UPDATE bots SET seed_prompt_hash = '' WHERE id = ?").run(id);
+    }
     return { bot: getBot(db, id) };
+  });
+
+  /** 把内置 Bot 的提示词恢复成当前角色画像（用户改坏了、或想跟上新版本时用） */
+  app.post('/api/bots/:id/reset-prompt', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!resetBotPrompt(db, id)) return reply.code(400).send({ error: '只能恢复内置 Bot 的提示词' });
+    return { ok: true, bot: getBot(db, id) };
   });
 
   app.delete('/api/bots/:id', async (req, reply) => {
@@ -878,14 +1031,23 @@ export async function buildTriBot(): Promise<TriBotApp> {
     return { grants: settings.grants ?? [], sandbox: settings.sandbox, approval: settings.approval };
   });
 
+  const KEYED_GRANT_TOOLS = new Set(['run_command', 'http_fetch', 'mcp_call']);
   app.post('/api/grants', async (req, reply) => {
-    const { tool, scope, sessionId } = (req.body ?? {}) as {
-      tool?: string; scope?: 'session' | 'always'; sessionId?: string;
+    const { tool, scope, sessionId, key } = (req.body ?? {}) as {
+      tool?: string; scope?: 'session' | 'always'; sessionId?: string; key?: string;
     };
     if (!tool) return reply.code(400).send({ error: 'tool 必填' });
     if (scope !== 'session' && scope !== 'always') return reply.code(400).send({ error: 'scope 必须是 session / always' });
     if (scope === 'session' && !sessionId) return reply.code(400).send({ error: '会话级授权需要 sessionId' });
-    const next = withGrant(getSettings(), { tool, scope, sessionId });
+    if (NEVER_GRANTABLE.has(tool)) {
+      return reply.code(400).send({ error: `${tool} 的每一次操作都可能不同，必须逐次确认，不能预置授权` });
+    }
+    // 命令 / 抓取 / MCP 的授权是带指纹的（到「程序 + 子命令」「主机」「server/工具」这一级）。
+    // 经这个接口手工添加时必须把指纹写全，否则又变成「一条授权放行整个工具」
+    if (KEYED_GRANT_TOOLS.has(tool) && !(typeof key === 'string' && key.trim().length > 0 && key.startsWith(`${tool} `))) {
+      return reply.code(400).send({ error: `${tool} 的授权需要指明范围（key，如 "${tool} git status"）；在审批卡上选「本会话 / 总是允许」会自动带上` });
+    }
+    const next = withGrant(getSettings(), { tool, key: typeof key === 'string' ? key.trim() : undefined, scope, sessionId });
     saveSettings(next);
     return { grants: next.grants, sandbox: next.sandbox, approval: next.approval };
   });
@@ -1155,10 +1317,11 @@ export async function buildTriBot(): Promise<TriBotApp> {
       return reply.code(400).send({ error: 'cron 表达式无效（五段式，如 "0 9 * * 1-5"）' });
     }
     if (!getBot(db, String(b.botId))) return reply.code(400).send({ error: 'botId 不存在' });
-    return { routine: createRoutineWithSession(db, {
+    const created = createRoutineWithSession(db, {
       name: String(b.name).slice(0, 60), schedule: String(b.schedule), botId: String(b.botId), prompt: String(b.prompt),
       offpeakOnly: !!b.offpeakOnly,
-    }) };
+    });
+    return { routine: created };
   });
 
   app.patch('/api/routines/:id', async (req) => {
@@ -1167,11 +1330,16 @@ export async function buildTriBot(): Promise<TriBotApp> {
     const cur = db.prepare('SELECT * FROM routines WHERE id = ?').get(id) as any;
     if (!cur) return { error: '不存在' };
     if (b.schedule && !validateCron(String(b.schedule))) return { error: 'cron 表达式无效' };
+    const wasEnabled = !!cur.enabled;
     db.prepare('UPDATE routines SET name=?, schedule=?, bot_id=?, prompt=?, enabled=?, offpeak_only=? WHERE id=?').run(
       b.name ?? cur.name, b.schedule ?? cur.schedule, b.botId ?? cur.bot_id,
       b.prompt ?? cur.prompt, b.enabled === undefined ? cur.enabled : (b.enabled ? 1 : 0),
       b.offpeakOnly === undefined ? cur.offpeak_only : (b.offpeakOnly ? 1 : 0), id,
     );
+    // 重新启用：从「现在」开始算，不去补跑停用期间错过的那一次
+    if (!wasEnabled && b.enabled === true) {
+      db.prepare('UPDATE routines SET last_run_at = ? WHERE id = ?').run(new Date().toISOString(), id);
+    }
     return { routine: rowToRoutine(db.prepare('SELECT * FROM routines WHERE id = ?').get(id) as any) };
   });
 
@@ -1181,6 +1349,8 @@ export async function buildTriBot(): Promise<TriBotApp> {
     db.prepare('DELETE FROM routines WHERE id = ?').run(id);
     db.prepare('DELETE FROM routine_runs WHERE routine_id = ?').run(id);
     if (row) {
+      deleteSessionCheckpoints(db, row.session_id);
+      db.prepare('DELETE FROM tool_outputs WHERE session_id = ?').run(row.session_id);
       db.prepare('DELETE FROM messages WHERE session_id = ?').run(row.session_id);
       db.prepare('DELETE FROM sessions WHERE id = ?').run(row.session_id);
     }
@@ -1196,8 +1366,42 @@ export async function buildTriBot(): Promise<TriBotApp> {
   // ---------- 设置 ----------
   app.get('/api/settings', async () => ({ settings: getSettings() }));
 
-  app.put('/api/settings', async (req) => {
+  const SANDBOXES: AppSettings['sandbox'][] = ['read_only', 'workspace', 'full'];
+  const APPROVAL_MODES: AppSettings['approval'][] = ['ask_first', 'auto'];
+  app.put('/api/settings', async (req, reply) => {
     const incoming = (req.body ?? {}) as Partial<AppSettings>;
+    // 这个接口能改沙箱档位与授权，是最敏感的写接口之一：逐字段校验，不再原样合并
+    if (incoming.approval !== undefined && !APPROVAL_MODES.includes(incoming.approval)) {
+      return reply.code(400).send({ error: 'approval 只能是 ask_first / auto' });
+    }
+    if (incoming.sandbox !== undefined && !SANDBOXES.includes(incoming.sandbox)) {
+      return reply.code(400).send({ error: 'sandbox 只能是 read_only / workspace / full' });
+    }
+    if (incoming.grants !== undefined) {
+      if (!Array.isArray(incoming.grants)) return reply.code(400).send({ error: 'grants 必须是数组' });
+      for (const g of incoming.grants) {
+        const grant = g as unknown as { tool?: unknown; scope?: unknown } | null;
+        if (!grant || typeof grant !== 'object' || typeof grant.tool !== 'string' || (grant.scope !== 'session' && grant.scope !== 'always')) {
+          return reply.code(400).send({ error: 'grants 里有格式不对的条目（需要 tool 与 scope）' });
+        }
+        if (NEVER_GRANTABLE.has(grant.tool)) {
+          return reply.code(400).send({ error: `${grant.tool} 必须逐次确认，不能预置授权` });
+        }
+      }
+    }
+    const stringList = (v: unknown, name: string): string | null => {
+      if (v === undefined) return null;
+      if (!Array.isArray(v) || v.some((x) => typeof x !== 'string')) return `${name} 必须是字符串数组`;
+      return null;
+    };
+    for (const [name, value] of [['commandWhitelist', incoming.commandWhitelist], ['skillDirs', incoming.skillDirs]] as const) {
+      const bad = stringList(value, name);
+      if (bad) return reply.code(400).send({ error: bad });
+    }
+    if (incoming.commandWhitelist !== undefined) {
+      const bad = (incoming.commandWhitelist as string[]).find((w) => !/^[\w.-]+$/.test(w) || w.length > 40);
+      if (bad !== undefined) return reply.code(400).send({ error: `命令白名单里只能是程序名（字母、数字、- _ .），不接受「${bad}」` });
+    }
     const cur = getSettings();
     const merged: AppSettings = {
       routing: { ...cur.routing, ...incoming.routing },
@@ -1262,13 +1466,29 @@ export async function buildTriBot(): Promise<TriBotApp> {
     return { ok: true, settings: next };
   });
 
-  return { app, ctx, scheduler, token };
+  return {
+    app,
+    ctx,
+    scheduler,
+    token,
+    abortAll: () => {
+      for (const c of activeChats.values()) c.abort();
+    },
+  };
 }
 
 /** 独立进程启动：监听 127.0.0.1，写 daemon.json 供 CLI/App 发现 */
-export async function startServer(preferredPort?: number): Promise<{ app: FastifyInstance; port: number }> {
+export async function startServer(preferredPort?: number): Promise<{
+  app: FastifyInstance;
+  port: number;
+  token: string;
+  /** 自己收尾（幂等）：删 daemon.json、停调度、掐掉进行中的运行、关 HTTP。不负责 exit */
+  stop: () => Promise<void>;
+}> {
   const env = loadEnv();
-  const { app, scheduler, token } = await buildTriBot();
+  // 关停钩子在 stop 定义好之后再接上（路由先于它注册）
+  let shutdownHook: (() => void) | null = null;
+  const { app, scheduler, token, abortAll } = await buildTriBot({ onShutdown: () => shutdownHook?.() });
 
   let port = preferredPort ?? env.port;
   for (let i = 0; i < 11; i++) {
@@ -1280,23 +1500,46 @@ export async function startServer(preferredPort?: number): Promise<{ app: Fastif
       else throw e;
     }
   }
-  (globalThis as any).__tribotPort = port;
-
+  // 实际端口以 app.server.address() 为准（/api/health、Host 校验、CORS 都读它）
   const daemonFile = path.join(env.dataDir, 'daemon.json');
-  // token 写入 daemon.json：CLI 与 Electron 主进程从这里取，用于调 /api/*
-  fs.writeFileSync(daemonFile, JSON.stringify({ port, pid: process.pid, token, startedAt: nowIso() }, null, 2));
+  // token 写进 daemon.json：启动器（Electron 主进程 / 原生壳 / CLI）从这里取令牌去调 /api/*。
+  // 令牌就存在这里，所以这个文件的权限要收紧（Windows 上由用户目录的 ACL 兜底）。
+  fs.writeFileSync(daemonFile, JSON.stringify({ port, pid: process.pid, token, startedAt: nowIso() }, null, 2), { mode: 0o600 });
 
-  const shutdown = () => {
-    try { fs.rmSync(daemonFile, { force: true }); } catch { /* ignore */ }
-    scheduler.stop();
-    void app.close().then(() => process.exit(0));
+  let stopping = false;
+  /** 只删「自己的」daemon.json：端口顺延的场景下另一个实例可能已经覆盖了它 */
+  const clearDaemonFile = (): void => {
+    try {
+      const j = JSON.parse(fs.readFileSync(daemonFile, 'utf8'));
+      if (j?.port === port && j?.token === token) fs.rmSync(daemonFile, { force: true });
+    } catch { /* 读不到就没什么可删的 */ }
   };
+  const stop = async (): Promise<void> => {
+    if (stopping) return;
+    stopping = true;
+    clearDaemonFile();
+    scheduler.stop();
+    abortAll();
+    // 进行中的 SSE 长连接会让 close 一直等：最多等 3 秒
+    await Promise.race([app.close().catch(() => {}), new Promise<void>((r) => setTimeout(r, 3000))]);
+  };
+  const shutdown = () => { void stop().finally(() => process.exit(0)); };
+  shutdownHook = shutdown;
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
-  process.on('exit', () => { try { fs.rmSync(daemonFile, { force: true }); } catch { /* ignore */ } });
+  // 被 Ctrl+C 之外的途径结束（比如主进程强杀）时至少不留一份过期的 daemon.json
+  process.on('exit', clearDaemonFile);
 
   console.log(`[TriBot] server 已启动 http://127.0.0.1:${port}（数据目录 ${env.dataDir}）`);
-  return { app, port };
+  // 只有「直接用浏览器打开」的开发脚本会要求打印：把带令牌的入口地址打到控制台。
+  // 常规启动（Electron / 原生壳）不打印，令牌只经 daemon.json 交给启动器。
+  if (process.env.TRIBOT_PRINT_TOKEN_URL === '1') {
+    // 开发时页面由 Vite 提供：入口指向 Vite，端口与令牌照样经片段带过去
+    const dev = devOriginFrom(process.env.TRIBOT_DEV_URL, env.packaged);
+    const base = dev ?? `http://127.0.0.1:${port}`;
+    console.log(`[TriBot] 浏览器入口（含本地令牌，不要转发）：${base}/#port=${port}&token=${token}`);
+  }
+  return { app, port, token, stop };
 }
 
 // 注意：不要在本模块自动启动（打包入口 electron/server-entry.ts 负责），

@@ -6,6 +6,8 @@
 
 ## 结论：❌ 暂不能上线，有 1 个阻断项
 
+> 后续：2026-11-18 的修复**不完整**，2026-11-24 复审时用黑盒实测找到了三条绕过路径，已重做并回归。当前状态以文末「复审与重做（2026-11-24）」为准。
+
 | 门槛 | 判定 | 说明 |
 |---|---|---|
 | 安全 | ❌ **不通过** | 本地 server 无鉴权 + CORS 反射任意来源（见 B1） |
@@ -90,13 +92,15 @@
 
 ## 修复状态（2026-11-18）
 
+> ⚠️ 这张表里的 B1 三行**后来被复审推翻**（令牌校验可被百分号编码路径绕过、CORS 放行了 `Origin: null`、没有 Host 校验、令牌注入被页面 CSP 拦掉）。保留下来的 R1–R8 / S1 / S2 各行仍然成立。详见文末。
+
 已全部修复并验证：`pnpm typecheck` 无错 · 172 个测试全绿（core 165 + server 7）。
 
 | 项 | 状态 | 改动位置 | 做法 |
 |---|---|---|---|
-| **B1** | ✅ 已修 | `server/src/index.ts` | CORS 改白名单（只放 127.0.0.1/localhost/file://）；新增本地令牌（`TRIBOT_TOKEN` 或随机 24 字节），写入 `daemon.json`；`onRequest` 钩子对 `/api/*` 校验 Bearer 或 `?token=`（`/api/health` 例外）；SSE 手写头同样只回写本机来源；`/` 注入 `window.__TRIBOT_TOKEN__` |
-| B1 三端对接 | ✅ | `renderer/src/api.ts`、`electron/main.ts`、`cli/tb.mjs` | UI 从 URL/注入/localStorage 取令牌并统一加 `Authorization`；Electron 主进程读 `daemon.json` 并拼到加载 URL；CLI 从 `daemon.json`/环境变量取令牌 |
-| B1 回归测试 | ✅ | `server/tests/auth.test.ts` | 5 条：无令牌 401 / 带令牌 200 / health 免令牌 / 外站 Origin 无 Allow-Origin / 本机 Origin 有 |
+| **B1** | ⚠️ 当时判「已修」，复审推翻 | `server/src/index.ts` | CORS 改白名单（只放 127.0.0.1/localhost/file://）；新增本地令牌（`TRIBOT_TOKEN` 或随机 24 字节），写入 `daemon.json`；`onRequest` 钩子对 `/api/*` 校验 Bearer 或 `?token=`（`/api/health` 例外）；SSE 手写头同样只回写本机来源；`/` 注入 `window.__TRIBOT_TOKEN__` |
+| B1 三端对接 | ⚠️ 同上 | `renderer/src/api.ts`、`electron/main.ts`、`cli/tb.mjs` | UI 从 URL/注入/localStorage 取令牌并统一加 `Authorization`；Electron 主进程读 `daemon.json` 并拼到加载 URL；CLI 从 `daemon.json`/环境变量取令牌 |
+| B1 回归测试 | ⚠️ 覆盖不到绕过路径 | `server/tests/auth.test.ts` | 5 条：无令牌 401 / 带令牌 200 / health 免令牌 / 外站 Origin 无 Allow-Origin / 本机 Origin 有 |
 | **R1** | ✅ 已修 | `server/src/index.ts` | 同会话已有 run 时返回 **409**，不再覆盖 Map |
 | **R2** | ✅ 已修 | `core/src/db.ts` | `PRAGMA busy_timeout = 5000` + `synchronous = NORMAL`（WAL 下安全） |
 | **R3** | ✅ 已修 | `server/src/index.ts` | SSE 写队列 + `drain` 背压，队列上限 1000（超限丢弃新内容，防内存无界） |
@@ -108,6 +112,68 @@
 | **S2** | ✅ 已修 | `core/src/checkpoints.ts` | 恢复前对 root/target 做 `realpath` 二次校验，指向工作区外即拒绝 |
 | **R4** | ⏳ 未修（有意） | — | SSE 断线续传（event id / Last-Event-ID / 回放）需要持久化 run 事件序号，属功能增强而非缺陷修复，列入首个补丁 |
 
-### 上线判定更新
+### 上线判定更新（2026-11-18，已被复审修正）
 
-阻断项 B1 已消除，R1/R2/R3/R5/R6/R7/R8 + S1/S2 已修并全量回归通过。**当前可进入内测**；正式对外前建议补 R4（SSE 续传）与干净机器冒烟（首启/无 Key/断网/杀子进程）。
+当时判定「阻断项 B1 已消除，可进入内测」——**这个结论是错的**，见下一节。R4（SSE 续传）仍未做。
+
+---
+
+## 复审与重做（2026-11-24）
+
+> 方法：对着代码通读 + 在隔离实例上做黑盒探测（临时数据目录，不碰真实 `data/`）。
+> 当前状态（2026-11-24）：**`pnpm typecheck` 无错，244 个测试全绿（core 216 + server 28）；渲染层构建通过；端到端实测 26 项全过；三个打包脚本从头跑到尾；安装脚本自测通过。**
+>
+> **没能验证的一块**：Electron 的窗口进程。写这份记录的机器（Windows Insider build 26300）上 `electron.exe` 自身启动即崩溃
+> （系统事件日志 10-25 与 11-24 都有 0xC0000005 记录），以 Node 模式运行时写文件会 `EPERM`，所以 Electron 窗口、导航闸、权限闸、
+> 重启后重载这些主进程里的改动只过了类型检查。其余部分按主进程同样的方式（IPC 通道、父进程 pid、关停流程）用普通 Node 起 server 实测过。
+> 在能正常跑 Electron 的机器上执行 `pnpm smoke` 可以补上这一块（隐藏窗口、临时数据目录，约 20 秒）。
+>
+> 没有提交、没有推送；`site/downloads/` 里是修复之前的安装包，需要重新打包后才带上这一轮的改动。
+
+### 上一版 B1 为什么没修干净
+
+| # | 绕过路径 | 原因 |
+|---|---|---|
+| 1 | `/%61pi/sessions` 这类百分号编码的路径直接跳过令牌校验 | 钩子按**原始 URL** 判断是不是 `/api/*`，而路由匹配前会先解码 |
+| 2 | 任意网站的沙箱 iframe（`Origin: null`）、本机任意端口的页面都能跨域调 `/api/*` | CORS 把 `Origin: null` 和「任意回环端口」当成了自己人 |
+| 3 | DNS rebinding：攻击者域名解析到 `127.0.0.1` 后与 server 同源 | 完全没有校验 `Host` 头 |
+| 4 | 原生壳和「浏览器直接打开」模式下整个应用全是 401 | 令牌靠 `/` 里的一段内联脚本注入，而页面自己的 CSP 是 `default-src 'self'`，内联脚本被浏览器拦掉 |
+| 5 | `?token=` 会进访问日志和浏览器历史；`GET /` 免令牌即可读到令牌 | 令牌的投递方式本身 |
+
+### 这一轮做了什么
+
+| 项 | 做法 | 回归 |
+|---|---|---|
+| **鉴权重做** | 按**路由模式**判断是否免令牌；没匹配到路由的请求也要令牌；恒定时间比较；不再接受 `?token=` | `server/tests/auth.test.ts` |
+| **Host 校验** | 必须是「回环主机名 + 实际监听端口」 | 同上 |
+| **CORS 收紧** | 只认 server 自己的源；开发模式额外放行 `TRIBOT_DEV_URL`（必须是回环地址，打包版不认） | 同上 |
+| **令牌投递** | 启动器从 `daemon.json` 读令牌，经 URL **片段** `#port=…&token=…` 交给页面；页面存 `sessionStorage` 并抹掉地址栏。`GET /` 不再含令牌 | `auth.test.ts`「GET / 不再包含令牌」 |
+| **启动器确认身份** | Electron 带令牌调 `/api/status`；原生壳只认 `daemon.json` 里 pid 等于自己子进程的那一条 | 端到端实测（两种判据各一条） |
+| **三端对接** | 渲染层统一带鉴权头（含 PDF、皮肤图片）；高危与 `desktop` 不提供「本会话 / 总是允许」；Electron 从 server 加载页面并加导航 / 权限闸；C# / Python 壳同样 | 类型检查 + 构建 |
+| **授权带范围** | `run_command` 到「程序 + 子命令」、`http_fetch` 到主机名、`mcp_call` 到「server/工具」；旧的宽授权失效 | `core/tests/tools.test.ts` |
+| **无人值守** | 定时例程里需要确认的操作直接拒绝，不空等 | `core/tests/routines.test.ts` |
+| **工具白名单在执行时校验** | 以前只用于生成 schema | `core/tests/engine.test.ts` |
+| **路径与数据目录** | 真实路径校验（junction / 符号链接出不去）；工具只能碰数据目录的 `tasks/`、`workspaces/` | `tools.test.ts`、`auth.test.ts` |
+| **子进程** | 环境变量剔除主密钥 / API Key / 令牌；超时与停止结束整棵进程树 | `tools.test.ts` |
+| **命令分级** | 内联代码、管道重定向、下载执行、同名遮蔽程序一律高危 | `tools.test.ts` |
+| **`http_fetch`** | 主机名 + 解析结果双重内网检查，每一跳重定向重新校验 | `tools.test.ts` |
+| **SSE** | 有上限的写队列 + 严格遵守 `drain`；终止事件永远入队 | `server/tests/sse.test.ts` |
+| **检查点** | 回滚前先留「回滚前的现状」（回滚可撤销）；每会话上限 300 条 | `core/tests/checkpoints.test.ts` |
+| **内置 Bot 提示词** | 按指纹判断「用户改没改」，不再靠开头匹配；不再把用户的工具白名单重置 | `core/tests/bots.test.ts` |
+| **启动器健壮性** | 重启计数在稳定运行后清零；启动超时会收掉子进程；退出时让 server 自己收尾；server 盯着父进程，主进程没了自己退出 | IPC 关停、父进程消失后自行退出、`/api/shutdown` 已实测；重启后重载未经窗口验证 |
+| **令牌投递（页面侧）** | 真实无头浏览器打开 `http://127.0.0.1:<port>/#port=…&token=…`：界面连上、地址栏抹干净、CSP 拦住外站请求与外部图片、界面自己的请求全部 200 | 端到端实测 |
+| **打包** | 内置技能只从受控来源取；WebView2 SDK 与 Electron 运行时校验哈希；Linux 不再默认关沙箱；卸载脚本校验目录；注册表里的卸载命令引号修正 | 三个打包脚本从头跑到尾；安装脚本自测 |
+| **文档** | `docs/security.md` 重写为完整的威胁模型与边界说明 | — |
+
+机制细节与仍然存在的风险见 [security.md](security.md)。
+
+### 没有做的（都是有意留下，不是漏掉）
+
+| 项 | 说明 |
+|---|---|
+| R4 · SSE 断线续传 | 功能增强，列入后续 |
+| 「写文件也过审批门」 | 维持现状：写入被限制在任务工作区内、强制先读后写、自动留检查点，且只有带令牌的页面能发起对话。要不要给「覆盖已有文件」单独加审批是产品取舍，见 security.md §2.4 |
+| `http_fetch` 的 DNS 竞态 | 检查与实际请求是两次解析；要固定解析结果才能彻底堵住 |
+| 模块职责与耦合专项（子代理 C） | 仍未出报告 |
+| 代码签名 / 公证 | 安装包未签名 |
+| 应用内置角色与 DSH 技能的角色数不一致 | 应用里是 5 个内置 Bot，`SKILL.md` 与选角插件是 6 个角色 + 团队模式（多一个「写手」）。要不要给应用也加「写手」是产品决定 |

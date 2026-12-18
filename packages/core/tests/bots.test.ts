@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { openDb, type Db } from '../src/db.js';
-import { seedBots } from '../src/bots/seed.js';
+import { resetBotPrompt, seedBots } from '../src/bots/seed.js';
 import { ROLE_PROFILES, missingContract, roleForBotName } from '../src/bots/roles.js';
 
 // 角色不是换名字：方法论、工具、思考档位、输出契约都要不同
@@ -80,5 +80,36 @@ describe('内置 Bot 团队', () => {
     expect(custom.system_prompt).toBe('我自己改过的提示词');
     expect(custom.thinking).toBe('standard');
     expect((db.prepare("SELECT COUNT(*) c FROM bots WHERE name = '审稿人'").get() as any).c).toBe(1);
+  });
+
+  it('用户改过的内置提示词在下次启动时保持原样；给自建 Bot 裁剪的工具不会被重置；可一键恢复默认', () => {
+    const engineer = () => db.prepare("SELECT id, system_prompt FROM bots WHERE name = '工程师'").get() as { id: string; system_prompt: string };
+    const original = engineer().system_prompt;
+
+    // 保留原提示词、只在后面加自己的规则——以前只看开头是不是「【身份】」，重启就被还原
+    const custom = `${original}\n【我的补充规则】回答尽量简短。`;
+    db.prepare("UPDATE bots SET system_prompt = ? WHERE name = '工程师'").run(custom);
+    seedBots(db);
+    expect(engineer().system_prompt).toBe(custom);
+
+    // 自建 Bot 只给读文件工具：重启后必须还是这样
+    db.prepare(
+      'INSERT INTO bots(id, name, emoji, role, system_prompt, tools, model_pref, thinking, builtin, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+    ).run('custom-limited', '我的Bot', '🤖', '', '只读助手', JSON.stringify(['list_dir']), null, null, 0, new Date().toISOString());
+    seedBots(db);
+    const tools = JSON.parse((db.prepare("SELECT tools FROM bots WHERE id = 'custom-limited'").get() as any).tools);
+    expect(tools).toEqual(['list_dir']);
+
+    // 用户主动恢复默认
+    expect(resetBotPrompt(db, engineer().id)).toBe(true);
+    expect(engineer().system_prompt).toBe(original);
+    // 恢复默认之后再启动：提示词与当前种子一致，保持同步
+    seedBots(db);
+    expect(engineer().system_prompt).toBe(ROLE_PROFILES.engineer.prompt);
+  });
+
+  it('内置提示词没被改过时，随版本更新；恢复默认只对内置 Bot 生效', () => {
+    expect(resetBotPrompt(db, 'custom-limited')).toBe(false);
+    expect(resetBotPrompt(db, 'no-such-bot')).toBe(false);
   });
 });

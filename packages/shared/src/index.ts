@@ -48,9 +48,16 @@ export interface ToolGrant {
   scope: 'session' | 'always';
   /** scope=session 时限定会话 */
   sessionId?: string;
+  /** 授权指纹：这一份授权到底覆盖多大范围（见 core 的 grantKey）。
+   *  run_command 是「程序 + 子命令」，http_fetch 是主机名，mcp_call 是「server/工具」，其余等于工具名。
+   *  旧数据没有这个字段：对 GRANT_KEYED_TOOLS 里的工具一律视为无效（范围太宽，不再自动放行）。 */
+  key?: string;
   createdAt: string;
   note?: string;
 }
+
+/** 授权必须带范围指纹的工具（core 判定有效性、界面标出失效的旧授权，共用这一份名单） */
+export const GRANT_KEYED_TOOLS: readonly string[] = ['run_command', 'http_fetch', 'mcp_call'];
 
 export interface ModelInfo {
   id: string; // 完整模型 id（发给 API 的名字）
@@ -419,8 +426,15 @@ export type StreamEvent =
       degraded?: boolean;
     };
 
+/** 免令牌的健康检查：只暴露端口发现需要的最小信息（数据目录、Key 配置情况在需要令牌的 /api/status 里） */
 export interface HealthInfo {
   ok: boolean;
+  version: string;
+  port: number;
+}
+
+/** 需要令牌的本机状态（CLI `tb status` 用） */
+export interface StatusInfo {
   version: string;
   port: number;
   keys: Record<ProviderId, boolean>;

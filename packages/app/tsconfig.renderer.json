@@ -8,5 +8,5 @@
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "noEmit": true
   },
-  "include": ["renderer/src/**/*.ts", "renderer/src/**/*.tsx", "renderer/vite.config.ts"]
+  "include": ["renderer/src/**/*.ts", "renderer/src/**/*.tsx", "renderer/vite.config.mts"]
 }

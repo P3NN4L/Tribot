@@ -2,8 +2,9 @@ import { useEffect, useState } from 'react';
 import type {
   AppSettings, Bot, ModelInfo, PluginCatalog, PluginCategory, Routine, RoutineRun, SkillMeta, ThinkingEffort,
 } from '@tribot/shared';
-import { SKIN_PRESETS } from '@tribot/shared';
+import { SKIN_PRESETS, GRANT_KEYED_TOOLS } from '@tribot/shared';
 import { BotIcon } from './botIcons.js';
+import { useAuthedImageUrl } from './hooks.js';
 import { api, type KeyInfo, type ProviderPreset } from './api.js';
 
 const THINKING_LABEL: Record<ThinkingEffort, string> = { fast: '快速', standard: '标准', deep: '深度' };
@@ -47,6 +48,17 @@ export function BotsPanel({ bots, models, onChanged, onBack }: {
   };
   const usesStar = editing?.tools?.includes('*') ?? false;
 
+  /** 内置 Bot 的提示词改坏了、或想跟上新版本的默认画像：一键恢复（工具白名单不动） */
+  const resetPrompt = async () => {
+    if (!editing?.id) return;
+    try {
+      const { bot } = await api.resetBotPrompt(editing.id);
+      setEditing({ ...bot });
+      setMsg('');
+      await onChanged();
+    } catch (e: any) { setMsg(String(e?.message ?? e)); }
+  };
+
   const save = async () => {
     if (!editing?.name || !editing.systemPrompt) { setMsg('名字和职责提示词必填'); return; }
     try {
@@ -89,6 +101,12 @@ export function BotsPanel({ bots, models, onChanged, onBack }: {
             <div className="form-row"><label>一句话职责</label><input value={editing.role ?? ''} onChange={(e) => setEditing({ ...editing, role: e.target.value })} /></div>
             <div className="form-row"><label>职责提示词（system prompt）</label>
               <textarea rows={6} value={editing.systemPrompt ?? ''} onChange={(e) => setEditing({ ...editing, systemPrompt: e.target.value })} />
+              {editing.id && editing.builtin && (
+                <div className="row-gap">
+                  <button onClick={() => void resetPrompt()}>恢复默认提示词</button>
+                  <span className="muted">放弃你对这段提示词的修改，换回当前版本的内置画像；名字、工具白名单不受影响。</span>
+                </div>
+              )}
             </div>
             <div className="form-row"><label>工具白名单</label>
               <div className="tool-checks">
@@ -355,6 +373,8 @@ export function SettingsPanel({ onBack }: { onBack: () => void }) {
   const [modelPick, setModelPick] = useState<{ id: string; ids: string[]; selected: string[] } | null>(null);
   const [pickBusy, setPickBusy] = useState('');
   const [pickMsg, setPickMsg] = useState('');
+  // 皮肤预览图要带鉴权头取（/api/skin/image 不是免令牌路由），取回后转成 blob: 地址
+  const skinPreviewUrl = useAuthedImageUrl(settings?.skin?.file ? api.skinUrl(settings.skin.file) : null);
 
   const loadCreds = async () => {
     const r = await api.credentials();
@@ -720,7 +740,9 @@ export function SettingsPanel({ onBack }: { onBack: () => void }) {
               </div>
               <div className="skin-row">
                 {settings.skin?.file ? (
-                  <img className="skin-preview" src={api.skinUrl(settings.skin.file)} alt="皮肤预览" />
+                  skinPreviewUrl
+                    ? <img className="skin-preview" src={skinPreviewUrl} alt="皮肤预览" />
+                    : <div className="skin-preview empty">图片加载中…</div>
                 ) : (
                   <div className="skin-preview empty">还没有图片</div>
                 )}
@@ -1030,12 +1052,16 @@ export function SettingsPanel({ onBack }: { onBack: () => void }) {
         {tab === 'permissions' && (
         <section className="wide">
           <h3>已授权工具（{grants.length}）</h3>
-          {grants.length === 0 && <p className="muted">还没有长期授权。审批卡里点「本会话 / 总是允许」会出现在这里。</p>}
+          {grants.length === 0 && <p className="muted">还没有长期授权。审批卡里点「本会话 / 总是允许」会出现在这里（高危操作和桌面控制不能长期授权）。</p>}
           {grants.length > 0 && (
             <div className="grant-list">
               {grants.map((g) => (
                 <div className="grant-row" key={g.id}>
-                  <code>{g.tool}</code>
+                  {/* key 是这份授权真正覆盖的范围（run_command 只到「程序 + 子命令」），比工具名有信息量得多 */}
+                  <code>{g.key ?? g.tool}</code>
+                  {!g.key && GRANT_KEYED_TOOLS.includes(g.tool) && (
+                    <span className="grant-scope stale" title="旧版授权没有记录范围（等于放行任意命令 / 任意站点），已不再生效，可以放心撤销">已失效</span>
+                  )}
                   <span className={`grant-scope ${g.scope}`}>{g.scope === 'always' ? '永久' : '本会话'}</span>
                   <span className="grant-note">{g.scope === 'always' ? '所有会话' : `会话 ${g.sessionId?.slice(0, 8) ?? ''}`}</span>
                   <span className="grant-time">{new Date(g.createdAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}</span>

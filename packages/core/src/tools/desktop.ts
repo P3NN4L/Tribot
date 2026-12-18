@@ -1,8 +1,10 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { RiskLevel } from '@tribot/shared';
 import type { ToolContext, ToolDef } from './index.js';
 import { rootsOf, safeResolve } from './index.js';
+import { childEnv } from './child-process.js';
 
 // ===== Windows 桌面自动化（PowerShell + user32）=====
 // 权限：risk = high，走现有审批（自动模式直接拒、询问模式逐次问）。
@@ -32,9 +34,19 @@ public class Win32{
   public struct RECT{public int Left,Top,Right,Bottom;}
 }`;
 
-/** SendKeys 特殊字符转义：把 + ^ % ~ ( ) { } [ ] 包进 {} */
-function escapeSendKeys(s: string): string {
-  return s.replace(/[\+\^\%~\(\)\{\}\[\]]/g, (c) => `{${c}}`);
+/** 行格式 pid|进程名|标题|x,y,w,h|hwnd。标题里可能带「|」（浏览器、Office 常见），
+ *  所以两头固定取、中间整段都算标题——以前按 5 段硬拆，带竖线的窗口整行被丢掉 */
+function parseWindowLine(t: string): WinEntry | null {
+  const parts = t.split('|');
+  if (parts.length < 5) return null;
+  const pid = parts[0];
+  const proc = parts[1];
+  const hwnd = parts[parts.length - 1];
+  const rect = parts[parts.length - 2];
+  const title = parts.slice(2, -2).join('|');
+  const [x, y, w, h] = rect.split(',').map(Number);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return { pid: Number(pid), proc, title, x, y, w, h, hwnd };
 }
 
 function runPowerShell(script: string): Promise<{ code: number; stdout: string; stderr: string }> {
@@ -43,6 +55,7 @@ function runPowerShell(script: string): Promise<{ code: number; stdout: string; 
     const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
       windowsHide: true,
       timeout: PS_TIMEOUT,
+      env: childEnv(), // 不把主密钥 / API Key / 本地令牌带给 PowerShell
     });
     let out = '';
     let errTxt = '';
@@ -99,11 +112,8 @@ async function listWindows(): Promise<WinEntry[]> {
   if (r.code !== 0) throw new Error(`枚举窗口失败：${r.stderr.slice(0, 400) || r.stdout.slice(0, 400)}`);
   const out: WinEntry[] = [];
   for (const line of r.stdout.split(/\r?\n/)) {
-    const t = line.trim();
-    if (!t || !t.includes('|')) continue;
-    const [pid, proc, title, rect, hwnd] = t.split('|');
-    const [x, y, w, h] = rect.split(',').map(Number);
-    if (Number.isFinite(x)) out.push({ pid: Number(pid), proc, title, x, y, w, h, hwnd });
+    const entry = parseWindowLine(line.trim());
+    if (entry) out.push(entry);
   }
   return out;
 }
@@ -127,7 +137,15 @@ function resolveTarget(windows: WinEntry[], title: string): { entry: WinEntry } 
  * Windows 前台锁：后台进程 SetForegroundWindow 会失败，用「先按一下 Alt」的经典办法解锁；
  * 成败以 GetForegroundWindow()==目标 为准（客观事实，不信返回值）。 */
 const FOCUS_SCRIPT = (hwnd: string) => `${PS_HEAD}
-$h = [IntPtr]${hwnd}
+${focusBlock(hwnd)}
+if ($ok) { 'FOCUS_OK' } else { 'FOCUS_FAIL' }
+`;
+
+/** 把目标窗口恢复并置前台，并以 GetForegroundWindow()==目标 为准。
+ *  动作脚本把它放在同一段里、紧挨着动作执行：以前「置前台」和「动作」分属两个 PowerShell 进程，
+ *  中间要各自编译 Add-Type，间隔可达秒级——用户这期间一切窗，按键就落进了别的窗口。 */
+function focusBlock(hwnd: string): string {
+  return `$h = [IntPtr]${hwnd}
 $ok = $false
 if ([Win32]::GetForegroundWindow() -eq $h) {
   $ok = $true
@@ -135,29 +153,32 @@ if ([Win32]::GetForegroundWindow() -eq $h) {
   if ([Win32]::IsIconic($h)) { [void][Win32]::ShowWindow($h, 9) }
   Start-Sleep -Milliseconds 150
   [void][Win32]::SetForegroundWindow($h)
-  [Win32]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
-  [Win32]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+  [void][Win32]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+  [void][Win32]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
   [void][Win32]::SetForegroundWindow($h)
   Start-Sleep -Milliseconds 300
   if ([Win32]::GetForegroundWindow() -eq $h) { $ok = $true } else { $ok = $false }
 }
-if ($ok) { 'FOCUS_OK' } else { 'FOCUS_FAIL' }
 `;
+}
 
 const CLICK_SCRIPT = (hwnd: string, x: number, y: number) => `${PS_HEAD}
-$h = [IntPtr]${hwnd}
+${focusBlock(hwnd)}
+if (-not $ok) { throw 'window not in foreground' }
 $r = New-Object Win32+RECT
 [void][Win32]::GetWindowRect($h, [ref]$r)
 $px = $r.Left + ${x}
 $py = $r.Top + ${y}
 [void][Win32]::SetCursorPos($px, $py)
 Start-Sleep -Milliseconds 120
-[Win32]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
-[Win32]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+[void][Win32]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+[void][Win32]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
 "CLICK $px,$py"
 `;
 
 const TYPE_SCRIPT = (hwnd: string, text: string) => `${PS_HEAD}
+${focusBlock(hwnd)}
+if (-not $ok) { throw 'window not in foreground' }
 Add-Type -AssemblyName System.Windows.Forms
 # 本机环境存在低级键盘钩子，会吞掉「注入的」空格（真实键盘不受影响）；
 # 因此 type 走剪贴板 + Ctrl+V 粘贴通道（控制键组合不受该钩子影响），并备份/恢复剪贴板。
@@ -165,9 +186,7 @@ Add-Type -AssemblyName System.Windows.Forms
 \$bk = \$null
 try { \$bk = Get-Clipboard -Raw -ErrorAction SilentlyContinue } catch {}
 try { Set-Clipboard -Value \$text -ErrorAction Stop } catch { throw '写入剪贴板失败：' + \$_.Exception.Message }
-\$h = [IntPtr]${hwnd}
-[void][Win32]::SetForegroundWindow(\$h)
-Start-Sleep -Milliseconds 350
+Start-Sleep -Milliseconds 150
 [System.Windows.Forms.SendKeys]::SendWait('^v')
 Start-Sleep -Milliseconds 400
 try { if (\$null -ne \$bk -and \$bk -ne '') { Set-Clipboard -Value \$bk } } catch {}
@@ -175,10 +194,10 @@ try { if (\$null -ne \$bk -and \$bk -ne '') { Set-Clipboard -Value \$bk } } catc
 `;
 
 const KEY_SCRIPT = (hwnd: string, keys: string) => `${PS_HEAD}
+${focusBlock(hwnd)}
+if (-not $ok) { throw 'window not in foreground' }
 Add-Type -AssemblyName System.Windows.Forms
-$h = [IntPtr]${hwnd}
-[void][Win32]::SetForegroundWindow($h)
-Start-Sleep -Milliseconds 300
+Start-Sleep -Milliseconds 150
 [System.Windows.Forms.SendKeys]::SendWait('${keys.replace(/'/g, "''")}')
 'KEY_OK'
 `;
@@ -232,12 +251,15 @@ export const desktop: ToolDef = {
       return fail(`action "${action}" 需要 title 参数定位目标窗口`);
     }
 
+    // list_windows 只是列窗口（进程名/标题/位置），不构成高危；其余动作每次都要人确认
+    const risk: RiskLevel = action === 'list_windows' ? 'low' : 'high';
     const decision = await ctx.approvals.request({
+      signal: ctx.signal, // 等审批时点「停止」要能立刻退出
       sessionId: ctx.sessionId,
       botName: ctx.bot.name,
       tool: 'desktop',
       args: { action, title: args.title, x: args.x, y: args.y, text: args.text, keys: args.keys, path: args.path },
-      risk: 'high',
+      risk,
       reason: `桌面操作 ${action}${args.title ? `：窗口 "${String(args.title).slice(0, 40)}"` : ''}`,
     });
     if (decision !== 'approved') return fail(`审批未通过（${decision === 'denied' ? '已拒绝' : '超时'}）`);
@@ -258,11 +280,13 @@ export const desktop: ToolDef = {
       if ('error' in target) return fail(target.error);
       const { entry } = target;
       const rectNote = `目标：${entry.proc} | ${entry.title.slice(0, 60)} | (${entry.x},${entry.y}) ${entry.w}x${entry.h}`;
-
-      // 前置：恢复并置前台，保证动作落在目标窗口
-      const focus = await runPowerShell(FOCUS_SCRIPT(entry.hwnd));
-      if (!focus.stdout.includes('FOCUS_OK')) {
-        return fail(`${rectNote}\n无法把窗口置前台（${focus.stderr.slice(0, 200) || focus.stdout.slice(0, 200)}）`);
+      // click / type / key 的「置前台 + 校验」已经并进动作脚本里紧挨着执行；只有截图还单独走一次
+      const needsSeparateFocus = action === 'screenshot';
+      if (needsSeparateFocus) {
+        const focus = await runPowerShell(FOCUS_SCRIPT(entry.hwnd));
+        if (!focus.stdout.includes('FOCUS_OK')) {
+          return fail(`${rectNote}\n无法把窗口置前台（${focus.stderr.slice(0, 200) || focus.stdout.slice(0, 200)}）`);
+        }
       }
 
       if (action === 'click') {
@@ -273,6 +297,7 @@ export const desktop: ToolDef = {
           return fail(`${rectNote}\n坐标 (${x},${y}) 超出窗口范围 0..${entry.w - 1} x 0..${entry.h - 1}，拒绝越界点击`);
         }
         const r = await runPowerShell(CLICK_SCRIPT(entry.hwnd, x, y));
+        if (r.stderr.includes('window not in foreground')) return fail(`${rectNote}\n目标窗口没有在前台（用户可能切了窗），已放弃点击`);
         return r.code === 0 && r.stdout.includes('CLICK')
           ? ok(`${rectNote}\n已点击窗口内相对坐标 (${x},${y})`)
           : fail(`${rectNote}\n点击失败：${(r.stderr || r.stdout).slice(0, 300)}`);
@@ -281,7 +306,9 @@ export const desktop: ToolDef = {
       if (action === 'type') {
         const text = String(args.text ?? '');
         if (!text) return fail('type 需要 text 参数');
-        const r = await runPowerShell(TYPE_SCRIPT(entry.hwnd, escapeSendKeys(text)));
+        // type 走剪贴板粘贴，不是 SendKeys：不能再做 SendKeys 转义，否则代码里的 (){}[]+^%~ 会被原样粘出去
+        const r = await runPowerShell(TYPE_SCRIPT(entry.hwnd, text));
+        if (r.stderr.includes('window not in foreground')) return fail(`${rectNote}\n目标窗口没有在前台（用户可能切了窗），已放弃输入`);
         return r.code === 0 && r.stdout.includes('TYPE_OK')
           ? ok(`${rectNote}\n已输入 ${text.length} 个字符`)
           : fail(`${rectNote}\n输入失败：${(r.stderr || r.stdout).slice(0, 300)}`);
@@ -290,7 +317,10 @@ export const desktop: ToolDef = {
       if (action === 'key') {
         const keys = String(args.keys ?? '');
         if (!keys) return fail('key 需要 keys 参数');
+        // Ctrl+Esc 会拉起开始菜单，紧接着就能敲出 cmd / PowerShell——等于绕过 run_command 的白名单和审批
+        if (/\^\s*\{\s*ESC\s*\}/i.test(keys)) return fail('不允许发送 Ctrl+Esc（会打开开始菜单）');
         const r = await runPowerShell(KEY_SCRIPT(entry.hwnd, keys));
+        if (r.stderr.includes('window not in foreground')) return fail(`${rectNote}\n目标窗口没有在前台（用户可能切了窗），已放弃按键`);
         return r.code === 0 && r.stdout.includes('KEY_OK')
           ? ok(`${rectNote}\n已发送按键：${keys}`)
           : fail(`${rectNote}\n按键失败：${(r.stderr || r.stdout).slice(0, 300)}`);
